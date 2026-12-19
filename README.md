@@ -5,7 +5,29 @@ Forge Neo + Anima 전용 확장. 캔버스 하나에서 한 번에 그리면서,
 
 - 캔버스를 자르지 않으므로 두 캐릭터가 서로 보면서 그려진다 → 상호작용이 가능
 - 전체 그림 위에 결과를 더하는 단계가 없으므로 "유령 캐릭터"가 구조적으로 생기지 않는다
-- v0.2: **영역별 로라** — 블록 안에 쓴 `<lora:...>`는 그 영역에만 적용된다
+- **영역별 로라**: 블록 안에 쓴 `<lora:...>`는 그 영역에만 적용된다
+- **마스크 캔버스**: 직사각형 대신 색으로 칠한 모양으로 영역을 정한다 (6색)
+- **앞뒤 순서(Z)**, **자세 먼저 잡기(ramp)**, PNG Info로 설정·마스크 되살리기
+
+![카나 × 니노, 영역 로라](images/06_lora.webp)
+
+## 언제 쓰나
+
+Anima는 문장만으로도 단순한 2인 구도를 꽤 잘 나눈다. 이 확장은 그걸로 부족할 때 쓴다.
+
+- **캐릭터 로라 여러 개**: 로라는 문장으로 나눌 수 없어서, 확장 없이는 그림 전체에 같이 걸린다
+- **역할이 있는 상호작용**: 안기, 볼 맞대기처럼 누가 무엇을 하는지 정해야 할 때
+- **마스크로 구도 잡기**: 기울어진 구도, 위아래 배치, 키 차이
+
+## 설치
+
+Forge → **Extensions** → **Install from URL**에 아래 주소를 넣고 Install → Forge 재시작.
+
+```
+https://github.com/drawaing/anima-regional-attention
+```
+
+**Forge Neo + Anima 전용**이다. SDXL 등 다른 모델에서는 동작하지 않는다.
 
 ## 문법
 
@@ -20,6 +42,8 @@ Forge Neo + Anima 전용 확장. 캔버스 하나에서 한 번에 그리면서,
 | `RW=a@b` | 가로 범위 (0~1) | `0@1` |
 | `RH=a@b` | 세로 범위 (0~1) | `0@1` |
 | `S=값` | 영역 프롬프트 강도 | `1` |
+| `Z=값` | 앞뒤 순서, 클수록 앞 | `0` |
+| `M=A~F` | 캔버스에 칠한 마스크 색 | 없음 |
 
 - `<rgn` 뒤에는 **콜론(:) 없이 띄어쓰기**로 옵션을 적는다. (`<rgn:...>`로 쓰면 Forge가 로라 태그로 오인한다)
 - 블록 안의 내용은 전체 프롬프트에서 빠지고, 해당 영역에서만 쓰인다.
@@ -89,7 +113,8 @@ PNG Info에서 **Send to txt2img**를 누르면 슬라이더와 마스크 캔버
 
 - **자세 먼저 잡기** (ramp, 기본 0 = 꺼짐): 1차 생성 스텝의 앞 N% 동안 영역 효과를 0에서 1까지 서서히 올린다.
   초반에는 공통 프롬프트가 자세와 구도를 잡고, 그 뒤 영역 프롬프트와 로라가 캐릭터를 그린다.
-  키스·포옹처럼 자세가 꼬이는 그림에서 15~30%로 시험. 너무 높이면 머리 스타일·체형 같은 큰 특징이 덜 반영된다.
+  키스·포옹처럼 자세가 꼬이는 그림에서 10% 정도로 시험. 20% 이상이면 머리색·머리 모양 같은 큰 특징이 덜 반영된다.
+  보통은 0으로 두고, 자세가 안 잡힐 때만 쓴다.
   Hires.fix 단계에는 적용되지 않는다 (Hires에서는 항상 100%).
 - **영역 로라도 서서히 켜기** (기본 켜짐): 끄면 영역 로라는 첫 스텝부터 100%이고, 영역 프롬프트만 서서히 켜진다.
 
@@ -124,9 +149,107 @@ the girl on the right hugs the waist of the girl on the left,
 ## 제한
 
 - 배치 크기 > 1에서 샘플마다 영역 구성이 다르면, 로라 마스크는 첫 샘플 기준으로 적용된다.
-- LoRA Area의 `AW=`/`</lora>` 블록과 같은 프롬프트에 섞어 쓰지 말 것.
+- 다른 영역 분할 확장(Regional Prompter 등)과 같이 켜지 말 것.
 - 프롬프트 스케줄링 문법(`[a:b:0.5]`)은 영역 블록 안에서 지원하지 않는다.
 - 콘솔에 `[Regional Attn] N region(s) active` 가 찍히면 동작 중이다.
+
+## 예시
+
+설정은 모두 기본값(공통 비율 0.2, 경계 0.03, ramp 0), ER SDE / Beta, 30스텝, CFG 4.
+네거티브: `worst quality, low quality, bad anatomy, bad hands, extra fingers, blurry, watermark, text, nsfw, cleavage`
+
+### 1. 기본 2인 분할
+
+![기본 2인 분할](images/01_basic.webp)
+
+```
+masterpiece, best quality, 2girls, side by side, standing, looking at viewer, smile, cafe, indoors, upper body, medium breasts,
+<rgn RW=0@0.5> On the left is a girl with long silver hair, red eyes and a black hair ribbon, wearing a black gothic dress with frills. </rgn>
+<rgn RW=0.5@1> On the right is a girl with short orange hair, green eyes and a hairclip, wearing a yellow hoodie. </rgn>
+```
+
+### 2. 3인 분할
+
+![3인 분할](images/02_three.webp)
+
+```
+masterpiece, best quality, 3girls, standing in a row, looking at viewer, white background, simple background, upper body
+<rgn RW=0@0.33> 1girl, long black hair, blue eyes, glasses, school uniform, serafuku </rgn>
+<rgn RW=0.34@0.66> 1girl, pink twintails, purple eyes, maid, maid headdress, black maid dress, white apron </rgn>
+<rgn RW=0.67@1> 1girl, blonde hair, short hair, yellow eyes, white lab coat, black turtleneck </rgn>
+```
+
+- 영역끼리 겹치지 않게 나눈다. `maid`처럼 강한 개념은 옆 영역으로 번지기 쉬우니, 번지면 옷 이름만 남긴다.
+
+### 3. 상호작용 (역할 분리)
+
+![뒤에서 안기](images/03_hug.webp)
+
+```
+masterpiece, best quality, 2girls, hug, from side, upper body, sunset, outdoors,
+the silver-haired girl hugs the orange-haired girl from behind
+<rgn RW=0@0.55> 1girl, long silver hair, red eyes, black gothic dress, arms around waist, eyes closed </rgn>
+<rgn RW=0.45@1> 1girl, short orange hair, green eyes, yellow hoodie, surprised, blush, open mouth </rgn>
+```
+
+- 안는 동작(`arms around waist`)은 안는 사람 영역에만 쓴다. 공통에 두면 역할이 시드마다 바뀐다.
+
+### 4. 마스크 (위아래 배치)
+
+| 마스크 | 결과 |
+|---|---|
+| ![마스크](images/04_mask_canvas.png) | ![침대 위](images/04_mask.webp) |
+
+```
+masterpiece, best quality, 2girls, dutch angle, lying on bed, from above, bedroom,
+the silver-haired girl is on top of the orange-haired girl
+<rgn M=A> 1girl, long silver hair, red eyes, black gothic dress, smile </rgn>
+<rgn M=B> 1girl, short orange hair, green eyes, yellow hoodie, lying, on back, blush </rgn>
+```
+
+### 5. 앞뒤 순서 (Z)
+
+| 은발 `Z=1` | 주황 머리 `Z=1` |
+|---|---|
+| ![Z 1](images/05_z1.webp) | ![Z 2](images/05_z2.webp) |
+
+```
+masterpiece, best quality, 2girls, one girl in front of the other, looking at viewer, street, upper body
+<rgn RW=0@0.65 Z=1> 1girl, long silver hair, red eyes, black gothic dress </rgn>
+<rgn RW=0.35@1 Z=0> 1girl, short orange hair, green eyes, yellow hoodie </rgn>
+```
+
+- 오른쪽 그림은 두 영역의 `Z` 값만 서로 바꿨다.
+
+### 6. 영역 로라 (캐릭터 로라 2개)
+
+![카나 × 니노](images/06_lora.webp)
+
+```
+masterpiece, best quality, 2girls, cheek-to-cheek, cheek press, heads together, looking at viewer, close-up, upper body, school hallway, indoors, sunlight,
+the red-haired girl and the pink-haired girl press their cheeks together
+<rgn RW=0@0.52> <lora:kana_arima_anima_xipa:1.1> @kana_arima, arima kana, 1girl, red hair, red eyes, short hair, bob cut, inverted bob, blunt bangs, no pupils, @kana_uniform, school uniform, blue jacket, ribbon, blush, nervous smile </rgn>
+<rgn RW=0.48@1> <lora:Gotoubun-Nakano-Nino-Anima-3:1.1> Gotoubun-Nakano-Nino-Short, 1girl, magenta-pink bob haircut, blunt bangs, black butterfly hair ribbons, blue eyes, charcoal-grey blazer, white shirt, grin, peace sign </rgn>
+```
+
+- 머리색이 비슷한 두 캐릭터가 볼을 맞대도 얼굴·머리 장식·옷이 섞이지 않는다.
+- 영역 안에는 `solo`를 쓰지 않는다. 혼자 있는 구도로 끌려간다.
+
+### 7. 마스크 + 영역 로라 (키 차이)
+
+| 마스크 | 결과 |
+|---|---|
+| ![마스크](images/07_mask_lora_canvas.png) | ![린 × 어린 린](images/07_mask_lora.webp) |
+
+```
+masterpiece, best quality, 2girls, height difference, headpat, standing, looking at another, smile, school courtyard, outdoors, cowboy shot, sunlight,
+the tall girl on the left gently pats the head of the small girl on the right
+<rgn M=A> <lora:Rin-vn-anima:1.1> rinvn, 1girl, black hair, aqua eyes, long hair, two side up, ribbon, red shirt, black skirt, pleated skirt, black thighhighs, zettai ryouiki, homurahara academy school uniform, gentle smile, arm up, hand on another's head </rgn>
+<rgn M=B> <lora:Rin_Tohsaka_anima_v100:1.1> JSRin, tohsaka rin, 1girl, child, aged down, two side up, cross print red sweater, black pleated skirt, black thighhighs, looking up, blush, happy </rgn>
+```
+
+- 같은 캐릭터의 두 로라인데도, 십자가 무늬 스웨터(어린 린 로라)가 어린 린에게만 나온다.
+- 파란 영역을 낮게 칠하면 키 차이가 그대로 나온다. 쓰다듬는 손이 지나가는 가운데는 비워 둔다.
 
 ## 제거
 
