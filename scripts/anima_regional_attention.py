@@ -358,8 +358,8 @@ def lora_masks(regions, T, H, W, feather, device):
 _state = {
     'active': False,
     'samples': [],      # per batch sample: list of (region dict, context tensor)
-    'base': 0.3,
-    'feather': 0.06,
+    'base': 0.2,
+    'feather': 0.03,
     'lora_regions': [],  # regions (sample 0) that carry LoRAs, in order
     'ramp': 0.0,         # first-pass ramp-in length, fraction of steps (0 = off)
     'ramp_lora': True,   # ramp regional LoRA together with regional prompts
@@ -816,7 +816,7 @@ def _mask_args(args):
 
 def _script_args(args):
     """(enabled, base, feather, prepend, ramp_fraction, ramp_lora); ramp given in % in the UI."""
-    defaults = [True, 0.3, 0.06, True, 0, True]
+    defaults = [True, 0.2, 0.03, True, 0, True]
     values = list(args[:6]) + defaults[len(args[:6]):]
     enabled, base, feather, prepend, ramp, ramp_lora = values
     return bool(enabled), float(base), float(feather), bool(prepend), max(0.0, min(1.0, float(ramp) / 100.0)), bool(ramp_lora)
@@ -845,8 +845,8 @@ if scripts is not None:
         def ui(self, is_img2img):
             with gr.Accordion(f'Anima Regional Attention v{VERSION}', open=False):
                 enabled = gr.Checkbox(label='사용 (문법: <rgn RW=가로시작@끝 RH=세로시작@끝 S=세기 Z=앞뒤 M=마스크> <lora:이름:가중치> ... </rgn>)', value=True)
-                base = gr.Slider(label='공통 비율 (영역 안에서 공통 프롬프트가 차지하는 몫, 낮을수록 캐릭터 구분이 뚜렷)', minimum=0.0, maximum=1.0, step=0.05, value=0.3)
-                feather = gr.Slider(label='경계 부드럽게 (이미지 대비 비율, 클수록 자연스럽지만 섞임)', minimum=0.0, maximum=0.15, step=0.01, value=0.06)
+                base = gr.Slider(label='공통 비율 (영역 안에서 공통 프롬프트가 차지하는 몫, 낮을수록 캐릭터 구분이 뚜렷)', minimum=0.0, maximum=1.0, step=0.05, value=0.2)
+                feather = gr.Slider(label='경계 부드럽게 (이미지 대비 비율, 클수록 자연스럽지만 섞임)', minimum=0.0, maximum=0.15, step=0.01, value=0.03)
                 prepend = gr.Checkbox(label='공통 프롬프트를 각 영역 앞에 붙이기', value=True)
                 ramp = gr.Slider(label='자세 먼저 잡기 (1차 스텝 초반 몇 % 동안 영역 효과를 서서히 켬, 0 = 끔)', minimum=0, maximum=60, step=5, value=0)
                 ramp_lora = gr.Checkbox(label='영역 로라도 서서히 켜기 (자세 우선, 끄면 캐릭터 특징 우선)', value=True)
