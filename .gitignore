@@ -1,2 +1,6 @@
 __pycache__/
 *.pyc
+
+# Auto mask models are downloaded on first use (see models/LICENSES.md)
+models/*.pt
+models/*.part

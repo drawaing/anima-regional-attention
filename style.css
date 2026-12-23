@@ -1,0 +1,106 @@
+/* Anima Regional Attention */
+
+.rgn-panel .rgn-syntax {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px 6px;
+    min-height: 100%;
+    font-size: var(--text-sm);
+    color: var(--body-text-color-subdued);
+}
+
+.rgn-panel .rgn-syntax code,
+.rgn-panel .rgn-help code {
+    padding: 1px 5px;
+    border-radius: var(--radius-sm);
+    background: var(--background-fill-secondary);
+    font-size: 0.92em;
+}
+
+.rgn-panel .rgn-version {
+    margin-left: auto;
+    opacity: 0.7;
+}
+
+.rgn-panel .rgn-actions {
+    gap: 6px;
+}
+
+.rgn-panel .rgn-actions button {
+    flex: 0 1 auto;
+    min-width: 0;
+}
+
+.rgn-panel .rgn-help {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    font-size: var(--text-sm);
+    line-height: 1.5;
+    color: var(--body-text-color-subdued);
+}
+
+.rgn-panel .rgn-help > span:last-child {
+    flex: 1 1 320px;
+}
+
+.rgn-panel .rgn-chip {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 18px;
+    height: 18px;
+    border-radius: 50%;
+    background: var(--rgn-color);
+    color: #fff;
+    font-size: 11px;
+    font-weight: 600;
+    text-shadow: 0 0 2px rgba(0, 0, 0, 0.6);
+}
+
+/* Colour swatches and eraser injected into the Forge canvas toolbar. */
+.rgn-palette {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    padding-right: 6px;
+    margin-right: 2px;
+    border-right: 1px solid rgba(255, 255, 255, 0.18);
+}
+
+.rgn-palette .rgn-swatch {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 22px;
+    height: 22px;
+    padding: 0;
+    border: 2px solid transparent;
+    border-radius: 50%;
+    background: var(--rgn-color, #4a4a4a);
+    color: #fff;
+    font-size: 11px;
+    font-weight: 600;
+    line-height: 1;
+    text-shadow: 0 0 2px rgba(0, 0, 0, 0.7);
+    cursor: pointer;
+    opacity: 0.75;
+    transition: opacity 0.15s ease, border-color 0.15s ease;
+}
+
+.rgn-palette .rgn-swatch:hover {
+    opacity: 1;
+}
+
+.rgn-palette .rgn-swatch.active {
+    opacity: 1;
+    border-color: #fff;
+}
+
+.rgn-palette .rgn-eraser {
+    margin-left: 2px;
+    border-radius: 4px;
+    color: #e8e8e8;
+}

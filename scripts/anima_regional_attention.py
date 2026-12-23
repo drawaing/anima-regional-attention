@@ -261,6 +261,530 @@ def decode_mask_info(text):
     return bg, fg
 
 
+# ---------------------------------------------------------------------------
+# Auto mask (face detection + person segmentation, ADetailer's YOLO models)
+# ---------------------------------------------------------------------------
+
+# Models are tried in order. An entry is (file name, HF repo, file in that repo).
+# The file is looked for in this extension's models/ folder (the anime models
+# ship there, see models/LICENSES.md), then models/adetailer, then the local
+# HF cache; nothing is ever downloaded.
+# Anime head detection also finds people seen from behind or with hidden faces;
+# ADetailer's face models are the fallback.
+AUTO_FACE_MODELS = (
+    ('anime_head_detect_v2.0_s_yv11.pt', 'deepghs/anime_head_detection', 'head_detect_v2.0_s_yv11/model.pt'),
+    ('anime_head_detect_v2.0_n_yv11.pt', 'deepghs/anime_head_detection', 'head_detect_v2.0_n_yv11/model.pt'),
+) + tuple((n, 'Bingsu/adetailer', n) for n in ('face_yolov8s.pt', 'face_yolov8n.pt', 'face_yolov8m.pt', 'face_yolov9c.pt'))
+# The anime character model cuts overlapping characters apart far better than
+# ADetailer's COCO person models, which are the fallback.
+AUTO_PERSON_MODELS = (
+    ('anime_yolov8m_seg_akitop_v3.pt', 'AkitoP/Anime-yolov8-seg', 'ver3 - 简单+增强+coco2017.pt'),
+) + tuple((n, 'Bingsu/adetailer', n) for n in ('person_yolov8s-seg.pt', 'person_yolov8m-seg.pt', 'person_yolov8n-seg.pt'))
+# Whole-body boxes per person; they show which way someone lying down points.
+AUTO_BODY_MODELS = (
+    ('anime_person_detect_v1.1_s.pt', 'deepghs/anime_person_detection', 'person_detect_v1.1_s/model.pt'),
+)
+AUTO_BODY_FILL = 0.45  # body box less covered than this by the cutout gets an ellipse
+AUTO_BOX_ROOM = 0.12  # paint may reach this share of a body box past its edges
+# Promptable segmenter: cuts each person out of a tangled group. Optional.
+AUTO_SAM_MODELS = (
+    ('sam2.1_t.pt', None, None),
+)
+AUTO_SPINE = 1.5  # face sizes from a face toward its body
+AUTO_GROW = 0.07  # room around people, share of the long side
+AUTO_SMOOTH = 0.1  # blur size that rounds regions into blobs, share of the long side
+AUTO_MIN_FACE = 0.4  # faces smaller than this share of the biggest are background people
+AUTO_BACK_CONF = 0.5  # faceless person cutout this sure counts as someone seen from behind
+AUTO_OWN_CONF = 0.6  # person cutout this sure, holding one face, is that person's body
+_yolo_cache = {}
+
+
+# Models fetched on the first auto mask, into this extension's models/ folder:
+# file name -> (url pinned to a revision, sha256). Sources and licenses are in
+# models/LICENSES.md.
+AUTO_DOWNLOADS = {
+    'anime_head_detect_v2.0_s_yv11.pt': (
+        'https://huggingface.co/deepghs/anime_head_detection/resolve/06604feee81983792a57c21081e539c0ae229833/'
+        'head_detect_v2.0_s_yv11/model.pt',
+        '36696b547e37aac796f6cd3e473daefe5a314089d34f57dbd62b0629611bdab2'),
+    'anime_yolov8m_seg_akitop_v3.pt': (
+        'https://huggingface.co/AkitoP/Anime-yolov8-seg/resolve/6d60a6527c45570956e4219ae4b6f1419bce7cd5/'
+        'ver3%20-%20%E7%AE%80%E5%8D%95%2B%E5%A2%9E%E5%BC%BA%2Bcoco2017.pt',
+        '6d5b8d1bf8224dacbf13a75407afa1ed17a65f9c0d9baeefa4d00e733c4ec13c'),
+    'anime_person_detect_v1.1_s.pt': (
+        'https://huggingface.co/deepghs/anime_person_detection/resolve/e39c744c22432ad01f91dd254fe2b02c8d878b8c/'
+        'person_detect_v1.1_s/model.pt',
+        '6f0608454774dd1c6e245f1045007884da69731395013f73bdaa610dedd3477d'),
+    'sam2.1_t.pt': (
+        'https://github.com/ultralytics/assets/releases/download/v8.3.0/sam2.1_t.pt',
+        '3c1e81ca9b037dd39d70a014ddb9a813d6c4c4e12555420db7eaff31689bd4e3'),
+}
+
+
+def _models_dir():
+    return os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'models')
+
+
+def missing_auto_models():
+    """Names in AUTO_DOWNLOADS not found anywhere find_yolo_model looks."""
+    groups = (AUTO_FACE_MODELS, AUTO_PERSON_MODELS, AUTO_BODY_MODELS, AUTO_SAM_MODELS)
+    return [g[0][0] for g in groups if g[0][0] in AUTO_DOWNLOADS and find_yolo_model(g[:1]) is None]
+
+
+def download_auto_models(names):
+    """Fetch `names` into models/, checking each file's sha256. Returns failed names."""
+    import hashlib
+    import urllib.request
+    os.makedirs(_models_dir(), exist_ok=True)
+    failed = []
+    for name in names:
+        url, digest = AUTO_DOWNLOADS[name]
+        path = os.path.join(_models_dir(), name)
+        part = path + '.part'
+        try:
+            sha = hashlib.sha256()
+            req = urllib.request.Request(url, headers={'User-Agent': 'anima-regional-attention'})
+            with urllib.request.urlopen(req, timeout=60) as resp, open(part, 'wb') as out:
+                while True:
+                    chunk = resp.read(1 << 20)
+                    if not chunk:
+                        break
+                    sha.update(chunk)
+                    out.write(chunk)
+            if sha.hexdigest() != digest:
+                raise ValueError('sha256 mismatch')
+            os.replace(part, path)
+            print(f'{PREFIX} downloaded {name}')
+        except Exception as e:
+            print(f'{PREFIX} could not download {name}: {type(e).__name__}: {e}')
+            failed.append(name)
+            try:
+                os.remove(part)
+            except OSError:
+                pass
+    return failed
+
+
+def _adetailer_dirs():
+    # This extension's own models come first, then ADetailer's folder.
+    dirs = [_models_dir()]
+    try:
+        from modules import paths
+        dirs.append(os.path.join(paths.models_path, 'adetailer'))
+    except Exception:
+        pass
+    dirs.append(os.path.join('models', 'adetailer'))
+    return dirs
+
+
+def find_yolo_model(models):
+    """First model of `models` found in models/ folders or the local HF cache (never downloads)."""
+    for name, repo, repo_file in models:
+        for d in _adetailer_dirs():
+            path = os.path.join(d, name)
+            if os.path.isfile(path):
+                return path
+        if repo is None:
+            continue
+        try:
+            from huggingface_hub import hf_hub_download
+            return hf_hub_download(repo, repo_file, local_files_only=True)
+        except Exception:
+            continue
+    return None
+
+
+def _sam(path):
+    model = _yolo_cache.get(path)
+    if model is None:
+        _yolo_offline()
+        from ultralytics import SAM
+        model = _yolo_cache[path] = SAM(path)
+    return model
+
+
+def _yolo_offline():
+    # Never let ultralytics pip-install packages from inside the WebUI.
+    os.environ.setdefault('YOLO_AUTOINSTALL', 'False')
+    import ultralytics.utils
+    import ultralytics.utils.checks
+    ultralytics.utils.AUTOINSTALL = False
+    ultralytics.utils.checks.AUTOINSTALL = False
+
+
+def sam_bodies(rgb, faces, bodies):
+    """Face index -> bool [H, W] body mask cut by SAM, for the plausible ones.
+
+    Each person is prompted with their head (positive), the other heads
+    (negative) and their body box, or a box hanging down from the head.
+    SAM separates tangled people far better than distance from heads, but
+    on anime art it also bleeds into the background or swallows a
+    neighbour, so a mask is kept only when it looks like one body.
+    """
+    import cv2
+    import numpy as np
+    path = find_yolo_model(AUTO_SAM_MODELS)
+    if path is None or not faces:
+        return {}
+    H, W = rgb.shape[:2]
+    centers = [[(b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0] for b in faces]
+    prompts, points, labels = [], [], []
+    for i, b in enumerate(faces):
+        s = max(b[2] - b[0], b[3] - b[1])
+        box = bodies.get(i) or [b[0] - 1.2 * s, b[1] - 0.3 * s, b[2] + 1.2 * s, b[3] + 3.5 * s]
+        box = [max(0.0, box[0]), max(0.0, box[1]), min(float(W), box[2]), min(float(H), box[3])]
+        prompts.append(box)
+        points.append([centers[i]] + [c for k, c in enumerate(centers) if k != i])
+        labels.append([1] + [0] * (len(faces) - 1))
+    # One person per call: prompting everyone at once returns mostly hair.
+    model, bgr = _sam(path), np.ascontiguousarray(rgb[..., ::-1])
+    masks = []
+    for box, pts, lab in zip(prompts, points, labels):
+        res = model(bgr, bboxes=[box], points=[pts], labels=[lab], verbose=False)[0]
+        masks.append(res.masks.data.cpu().numpy().any(0) if res.masks is not None else np.zeros((H, W), bool))
+    out = {}
+    k = max(3, int(max(H, W) * 0.006)) | 1
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
+    for i, b in enumerate(faces):
+        m = cv2.resize(masks[i].astype(np.uint8), (W, H), interpolation=cv2.INTER_NEAREST)
+        m = cv2.morphologyEx(m, cv2.MORPH_OPEN, kernel)  # drop speckles
+        m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, kernel)
+        x1, y1, x2, y2 = (int(v) for v in b)
+        x1, y1, x2, y2 = max(x1, 0), max(y1, 0), min(x2, W), min(y2, H)
+        # Keep only the pieces that touch this head.
+        n, comp = cv2.connectedComponents(m)
+        ids = set(np.unique(comp[y1:y2, x1:x2]).tolist()) - {0}
+        if not ids:
+            continue
+        m = np.isin(comp, list(ids))
+        head_area = max((x2 - x1) * (y2 - y1), 1)
+        area = int(m.sum())
+        bx = prompts[i]
+        inside = m[int(bx[1]):int(bx[3]) + 1, int(bx[0]):int(bx[2]) + 1].sum()
+        if m[y1:y2, x1:x2].mean() < 0.3:  # not really this head
+            continue
+        if area < 1.5 * head_area or area > 0.5 * H * W:  # just hair, or the whole picture
+            continue
+        if inside < 0.85 * area:  # bled out of its body
+            continue
+        others = [g for k2, g in enumerate(faces) if k2 != i]
+        if any(m[max(int(g[1]), 0):int(g[3]), max(int(g[0]), 0):int(g[2])].mean() > 0.25 for g in others):
+            continue  # swallowed a neighbour's head
+        out[i] = m
+    # Two masks claiming the same body: trust neither.
+    for i in list(out):
+        for j in list(out):
+            if i < j and i in out and j in out:
+                inter = (out[i] & out[j]).sum()
+                if inter > 0.2 * min(out[i].sum(), out[j].sum()):
+                    del out[i], out[j]
+    return out
+
+
+def _yolo(path):
+    model = _yolo_cache.get(path)
+    if model is None:
+        _yolo_offline()
+        from ultralytics import YOLO
+        model = _yolo_cache[path] = YOLO(path)
+    return model
+
+
+def split_by_faces(faces, H, W, person=None, size_power=0.5, reach=3.5, owned=None, spine=AUTO_SPINE, bodies=None):
+    """Label map [H, W] uint8: 0 = no region, i + 1 = nearest face i.
+
+    `faces` are (x1, y1, x2, y2) boxes. Distance to a face is divided by
+    face_size ** size_power, so a bigger (nearer) face claims a bigger body.
+    `person` (bool [H, W]) limits labels to people; without it, pixels farther
+    than `reach` face sizes from every face stay empty.
+    `owned` maps face index -> (core, zone) bool [H, W] masks for a body that
+    is surely that person's: the core all goes to that face, and that face
+    claims nothing outside the zone (the core plus some room).
+    `bodies` maps face index -> (x1, y1, x2, y2) box of that person's whole
+    body: the spine then runs from the face across that box (a person lying
+    down points sideways), and the face reaches less far outside it.
+    """
+    import numpy as np
+    labels = np.zeros((H, W), np.uint8)
+    if not faces:
+        return labels
+    ys = np.arange(H, dtype=np.float32)[:, None]
+    xs = np.arange(W, dtype=np.float32)[None, :]
+    best = np.full((H, W), np.inf, np.float32)
+    near = np.zeros((H, W), bool)
+    # Bodies hang off faces the same way for everyone in a group shot (down
+    # when standing, down and back in a side-view row), so measure distance to
+    # a short "spine" from each face along the group's face -> body direction.
+    centers = [((x1 + x2) / 2.0, (y1 + y2) / 2.0) for x1, y1, x2, y2 in faces]
+    ux, uy = 0.0, 1.0
+    if person is not None and person.any():
+        py, px = np.nonzero(person)
+        vx = float(px.mean()) - sum(c[0] for c in centers) / len(centers)
+        vy = float(py.mean()) - sum(c[1] for c in centers) / len(centers)
+        norm = (vx * vx + vy * vy) ** 0.5
+        if norm > 1e-3:
+            ux, uy = vx / norm, vy / norm
+    for i, (x1, y1, x2, y2) in enumerate(faces):
+        cx, cy = centers[i]
+        size = max(float(x2 - x1), float(y2 - y1), 1.0)
+        length = spine * size
+        fx, fy = ux, uy
+        box = (bodies or {}).get(i)
+        if box is not None:
+            bx, by = (box[0] + box[2]) / 2.0 - cx, (box[1] + box[3]) / 2.0 - cy
+            norm = (bx * bx + by * by) ** 0.5
+            if norm > 0.25 * size:
+                fx, fy = bx / norm, by / norm
+            # Run the spine most of the way to the far end of the body box.
+            far = max((px_ - cx) * fx + (py_ - cy) * fy for px_ in (box[0], box[2]) for py_ in (box[1], box[3]))
+            length = max(length, 0.8 * far)
+        elif person is not None and uy > 0.8:
+            # Standing people: the body runs all the way down, so follow the
+            # spine to where the person region ends (a tall woman beside a
+            # child keeps her whole skirt). Blend in as the shot gets upright.
+            steps = np.arange(0.0, float(H + W), max(size / 4.0, 1.0))
+            px = (cx + steps * ux).astype(int)
+            py = (cy + steps * uy).astype(int)
+            ok = (px >= 0) & (px < W) & (py >= 0) & (py < H)
+            on = np.zeros_like(ok)
+            on[ok] = person[py[ok], px[ok]]
+            if on.any():
+                reach_len = float(steps[np.nonzero(on)[0][-1]])
+                w = min(1.0, (uy - 0.8) / 0.15)
+                length = max(length, length + (reach_len - length) * w)
+        t = np.clip((xs - cx) * fx + (ys - cy) * fy, 0.0, length)
+        raw = np.sqrt((xs - cx - t * fx) ** 2 + (ys - cy - t * fy) ** 2)
+        d = raw / size ** size_power
+        if box is not None:
+            # Outside its own body box a person reaches less far.
+            mx, my = 0.1 * (box[2] - box[0]), 0.1 * (box[3] - box[1])
+            outside = (xs < box[0] - mx) | (xs > box[2] + mx) | (ys < box[1] - my) | (ys > box[3] + my)
+            d = np.where(outside, d * 1.6, d)
+        if owned and i in owned:
+            d[~owned[i][1]] = np.inf  # this face's body is known: stay near it
+        closer = d < best
+        best[closer] = d[closer]
+        labels[closer] = i + 1
+        near |= raw <= reach * size
+    # Bigger bodies first, so a smaller (usually nearer) one wins where they overlap.
+    for i, (core, _) in sorted((owned or {}).items(), key=lambda kv: -int(kv[1][0].sum())):
+        labels[core] = i + 1
+    # A head always keeps its own colour: in a side-view row the spine of the
+    # person in front runs straight through the next face otherwise. Smaller
+    # heads first, so a bigger (nearer) head wins where two overlap.
+    for i in sorted(range(len(faces)), key=lambda k: max(faces[k][2] - faces[k][0], faces[k][3] - faces[k][1])):
+        x1, y1, x2, y2 = faces[i]
+        cx, cy = (x1 + x2) / 2.0, (y1 + y2) / 2.0
+        rx, ry = max((x2 - x1) * 0.45, 1.0), max((y2 - y1) * 0.45, 1.0)
+        labels[((xs - cx) / rx) ** 2 + ((ys - cy) / ry) ** 2 <= 1.0] = i + 1
+    labels[~(person if person is not None else near)] = 0
+    return labels
+
+
+def _match_bodies(faces, boxes):
+    """Map face index -> body box, for boxes that hold exactly one head.
+
+    A box holding a neighbour's head too is left out: whoever took it would
+    run their body across the neighbour. Most confident box first.
+    """
+    bodies = {}
+    for box, _ in sorted(boxes, key=lambda bc: -bc[1]):
+        heads = [k for k, g in enumerate(faces) if _overlap_head(g, box) >= 0.6]
+        if len(heads) == 1 and heads[0] not in bodies:
+            bodies[heads[0]] = box
+    return bodies
+
+
+def _overlap_head(head, box):
+    """Share of `head`'s area inside `box`."""
+    w = min(head[2], box[2]) - max(head[0], box[0])
+    h = min(head[3], box[3]) - max(head[1], box[1])
+    if w <= 0 or h <= 0:
+        return 0.0
+    return w * h / max((head[2] - head[0]) * (head[3] - head[1]), 1e-6)
+
+
+def _overlap(a, b):
+    """Intersection over the smaller box's area."""
+    w = min(a[2], b[2]) - max(a[0], b[0])
+    h = min(a[3], b[3]) - max(a[1], b[1])
+    if w <= 0 or h <= 0:
+        return 0.0
+    small = min((a[2] - a[0]) * (a[3] - a[1]), (b[2] - b[0]) * (b[3] - b[1]))
+    return w * h / max(small, 1e-6)
+
+
+def auto_mask_canvas(image, max_regions=MASK_SLOTS):
+    """PIL image -> (background RGB, foreground RGBA strokes, message).
+
+    Faces are found with ADetailer's face model and ordered left to right
+    (A, B, C, ...). People are cut out with the person-seg model and each
+    pixel goes to its nearest face. Overlaps are only roughly split; the user
+    fixes details with the brush.
+    """
+    import cv2
+    import numpy as np
+    rgb = np.array(image.convert('RGB'))
+    H, W = rgb.shape[:2]
+    bgr = np.ascontiguousarray(rgb[..., ::-1])  # ultralytics reads numpy arrays as BGR
+    face_path = find_yolo_model(AUTO_FACE_MODELS)
+    if face_path is None:
+        return rgb, None, '얼굴/머리 모델(face_yolov8n.pt 등)을 models/adetailer에서 찾지 못했어요. ADetailer를 설치하거나 모델 파일을 넣어 주세요.'
+    res = _yolo(face_path)(bgr, conf=0.3, verbose=False)[0]
+    found = []
+    # Most confident first; drop a box that mostly overlaps one already kept
+    # (the head model sometimes boxes a head twice, once with its horns or hat).
+    for b, _ in sorted(zip(res.boxes.xyxy.cpu().numpy().tolist(), res.boxes.conf.cpu().numpy().tolist()),
+                       key=lambda bc: -bc[1]):
+        if all(_overlap(b, k) < 0.6 for k in found):
+            found.append(b)
+
+    def center(b):
+        return (b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0
+
+    def size(b):
+        return max(b[2] - b[0], b[3] - b[1])
+
+    def holds(m, b):
+        cx, cy = center(b)
+        return bool(m[min(int(cy), H - 1), min(int(cx), W - 1)])
+
+    # Background extras (other customers, passers-by) have much smaller faces.
+    big = max((size(b) for b in found), default=0)
+    faces = [b for b in found if size(b) >= AUTO_MIN_FACE * big]
+
+    insts = []
+    person_path = find_yolo_model(AUTO_PERSON_MODELS)
+    if person_path is not None:
+        pres = _yolo(person_path)(bgr, conf=0.25, retina_masks=True, verbose=False)[0]
+        if pres.masks is not None:
+            for m, conf in zip(pres.masks.data.cpu().numpy(), pres.boxes.conf.cpu().numpy().tolist()):
+                if m.shape != (H, W):
+                    m = cv2.resize(m, (W, H), interpolation=cv2.INTER_LINEAR)
+                m = m > 0.5
+                if any(holds(m, b) for b in found) and not any(holds(m, b) for b in faces):
+                    continue  # a background extra's body
+                insts.append((m, conf))
+
+    # People seen from behind show no face: a confident cutout with no face
+    # in it that is not part of someone else gets a stand-in "face" at its middle.
+    standins = []
+    with_face = np.zeros((H, W), bool)
+    for m, _ in insts:
+        if any(holds(m, b) for b in found):
+            with_face |= m
+    for m, conf in insts:
+        area = int(m.sum())
+        if conf < AUTO_BACK_CONF or any(holds(m, b) for b in found) or area < max(big, 1) ** 2 \
+                or (m & with_face).sum() > 0.3 * area:
+            continue
+        ys, xs = np.nonzero(m)
+        cx, cy, half = float(xs.mean()), float(ys.mean()), area ** 0.5 / 6.0
+        standins.append(((cx - half, cy - half, cx + half, cy + half), m))
+    faces += [b for b, _ in standins]
+    if not faces:
+        return rgb, None, '얼굴을 찾지 못했어요. 직접 칠해 주세요.'
+    faces = sorted(faces, key=size, reverse=True)[:max_regions]
+    faces.sort(key=lambda b: center(b)[0])  # A, B, C ... from the left
+
+    # Body boxes tell which way each person lies (anime person detector).
+    bodies = {}
+    boxes = []
+    body_path = find_yolo_model(AUTO_BODY_MODELS)
+    if body_path is not None:
+        bres = _yolo(body_path)(bgr, conf=0.3, verbose=False)[0]
+        boxes = list(zip(bres.boxes.xyxy.cpu().numpy().tolist(), bres.boxes.conf.cpu().numpy().tolist()))
+        bodies = _match_bodies(faces, boxes)
+
+    person = None
+    owned = {}
+    if insts:
+        k = max(3, int(max(H, W) * 0.012)) | 1  # grow a little so hair tips and fingers fit
+        kernel = np.ones((k, k), np.uint8)
+        person = np.zeros((H, W), bool)
+        for m, conf in insts:
+            person |= m
+            # A confident cutout holding exactly one face is that person's
+            # whole body (e.g. the nearest girl in a side-view row).
+            hits = [i for i, b in enumerate(faces) if holds(m, b)]
+            if conf >= AUTO_OWN_CONF and len(hits) == 1 and hits[0] not in owned:
+                owned[hits[0]] = cv2.dilate(m.astype(np.uint8), kernel) > 0
+        for b, m in standins:
+            if b in faces:
+                owned[faces.index(b)] = cv2.dilate(m.astype(np.uint8), kernel) > 0
+        person = cv2.dilate(person.astype(np.uint8), kernel) > 0
+        # Drop blobs with no face in them (shelves, lamps taken for people).
+        _, blobs = cv2.connectedComponents(person.astype(np.uint8))
+        keep = set()
+        for x1, y1, x2, y2 in faces:
+            keep.update(np.unique(blobs[int(y1):int(y2) + 1, int(x1):int(x2) + 1]).tolist())
+        person = np.isin(blobs, list(keep - {0}))
+        # SAM cutouts that look like one body are surely that person's, but
+        # may be only part of them (hair and an arm): they don't fence the
+        # person in the way a whole-body cutout does.
+        sam_only = set()
+        for i, m in sam_bodies(rgb, faces, bodies).items():
+            person |= m
+            if i not in owned:
+                owned[i] = cv2.dilate(m.astype(np.uint8), kernel) > 0
+                sam_only.add(i)
+        # A face the person model missed (small, sketchy, cut off) still gets
+        # a blob around it instead of a sliver of a neighbour's region.
+        for b in faces:
+            x1, y1, x2, y2 = (int(v) for v in b)
+            if not person[max(y1, 0):y2 + 1, max(x1, 0):x2 + 1].any():
+                cx, cy = center(b)
+                cv2.circle(person.view(np.uint8), (int(cx), int(cy + 0.5 * size(b))), int(1.3 * size(b)), 1, -1)
+        # A body the cutout model mostly missed (a sketch, someone half
+        # hidden behind a friend) still gets a rough blob from its body box.
+        for i, box in bodies.items():
+            x1, y1, x2, y2 = (int(v) for v in box)
+            x1, y1, x2, y2 = max(x1, 0), max(y1, 0), min(x2, W), min(y2, H)
+            if x2 <= x1 or y2 <= y1 or person[y1:y2, x1:x2].mean() >= AUTO_BODY_FILL:
+                continue
+            cv2.ellipse(person.view(np.uint8), ((x1 + x2) // 2, (y1 + y2) // 2),
+                        (int((x2 - x1) * 0.42), int((y2 - y1) * 0.45)), 0, 0, 360, 1, -1)
+        # Leave generous room around people: generation never lands exactly
+        # on the old outline, and a loose region is easier to trim than to grow.
+        g = max(3, int(max(H, W) * AUTO_GROW)) | 1
+        grow = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (g, g))
+        person = cv2.dilate(person.astype(np.uint8), grow) > 0
+        owned = {i: (m, np.ones((H, W), bool) if i in sam_only else cv2.dilate(m.astype(np.uint8), grow) > 0)
+                 for i, m in owned.items()}
+        if boxes:
+            # The cutout model sometimes takes flat background (a mirror, a
+            # tree, big colour panels) for people, and the room above spreads
+            # it further: keep paint near some body box, or near a head no
+            # box holds.
+            near = np.zeros((H, W), np.uint8)
+            for box, _ in boxes:
+                mx, my = AUTO_BOX_ROOM * (box[2] - box[0]), AUTO_BOX_ROOM * (box[3] - box[1])
+                cv2.rectangle(near, (int(box[0] - mx), int(box[1] - my)), (int(box[2] + mx), int(box[3] + my)), 1, -1)
+            for b in faces:
+                if not any(_overlap_head(b, box) >= 0.6 for box, _ in boxes):
+                    cx, cy = center(b)
+                    cv2.circle(near, (int(cx), int(cy + size(b))), int(3 * size(b)), 1, -1)
+            person &= near > 0
+
+    labels = split_by_faces(faces, H, W, person, owned=owned, bodies=bodies)
+    if AUTO_SMOOTH > 0:
+        # Round everything into soft blobs, like a quick hand-painted mask:
+        # each pixel takes whichever label (or empty) dominates around it.
+        ks = max(3, int(max(H, W) * AUTO_SMOOTH)) | 1
+        votes = [cv2.GaussianBlur((labels == i).astype(np.float32), (ks, ks), 0) for i in range(len(faces) + 1)]
+        labels = np.argmax(np.stack(votes), 0).astype(np.uint8)
+    fg = np.zeros((H, W, 4), np.uint8)
+    for i, (_, color, _) in enumerate(MASK_COLORS[:len(faces)]):
+        sel = labels == i + 1
+        fg[sel, :3] = [int(color[k:k + 2], 16) for k in (1, 3, 5)]
+        fg[sel, 3] = 255
+    letters = ', '.join(MASK_COLORS[i][0] for i in range(len(faces)))
+    msg = f'{len(faces)}명 인식 (왼쪽부터 {letters}).'
+    if person is None:
+        msg += ' 인물 모델(person_yolov8s-seg.pt)이 없어 얼굴 주변만 칠했어요.'
+    return rgb, fg, msg + ' 겹친 곳은 대충 나뉘니 붓으로 고쳐 주세요.'
+
+
 _INFO_RE = re.compile(r'(base|feather|prepend|ramp|ramp_lora)=([^,\s%]+)')
 
 
@@ -843,45 +1367,44 @@ if scripts is not None:
             return scripts.AlwaysVisible
 
         def ui(self, is_img2img):
-            with gr.Accordion(f'Anima Regional Attention v{VERSION}', open=False):
-                enabled = gr.Checkbox(label='사용 (문법: <rgn RW=가로시작@끝 RH=세로시작@끝 S=세기 Z=앞뒤 M=마스크> <lora:이름:가중치> ... </rgn>)', value=True)
-                base = gr.Slider(label='공통 비율 (영역 안에서 공통 프롬프트가 차지하는 몫, 낮을수록 캐릭터 구분이 뚜렷)', minimum=0.0, maximum=1.0, step=0.05, value=0.2)
-                feather = gr.Slider(label='경계 부드럽게 (이미지 대비 비율, 클수록 자연스럽지만 섞임)', minimum=0.0, maximum=0.15, step=0.01, value=0.03)
-                prepend = gr.Checkbox(label='공통 프롬프트를 각 영역 앞에 붙이기', value=True)
-                ramp = gr.Slider(label='자세 먼저 잡기 (1차 스텝 초반 몇 % 동안 영역 효과를 서서히 켬, 0 = 끔)', minimum=0, maximum=60, step=5, value=0)
-                ramp_lora = gr.Checkbox(label='영역 로라도 서서히 켜기 (자세 우선, 끄면 캐릭터 특징 우선)', value=True)
+            tab = 'img2img' if is_img2img else 'txt2img'
+            with gr.Accordion('Anima Regional Attention', open=False, elem_id=f'rgn_panel_{tab}', elem_classes=['rgn-panel']):
+                with gr.Row(equal_height=True):
+                    enabled = gr.Checkbox(label='사용', value=True, scale=0, min_width=90)
+                    gr.HTML('<div class="rgn-syntax"><code>&lt;rgn RW=0@0.5 RH=0@1 S=1 Z=0 M=A&gt;</code> 캐릭터 프롬프트 '
+                            '<code>&lt;lora:이름:1&gt;</code> <code>&lt;/rgn&gt;</code>'
+                            f'<span class="rgn-version">v{VERSION}</span></div>')
+                with gr.Row():
+                    base = gr.Slider(label='공통 비율', minimum=0.0, maximum=1.0, step=0.05, value=0.2,
+                                     info='낮을수록 캐릭터 구분이 뚜렷해요')
+                    feather = gr.Slider(label='경계 부드럽게', minimum=0.0, maximum=0.15, step=0.01, value=0.03,
+                                        info='클수록 자연스럽지만 더 섞여요')
+                with gr.Row():
+                    ramp = gr.Slider(label='자세 먼저 잡기 (%)', minimum=0, maximum=60, step=5, value=0,
+                                     info='초반에 영역 효과를 서서히 켜요 (0 = 끔)')
+                    with gr.Column():
+                        prepend = gr.Checkbox(label='공통 프롬프트를 각 영역 앞에 붙이기', value=True)
+                        ramp_lora = gr.Checkbox(label='영역 로라도 서서히 켜기 (켜면 자세, 끄면 캐릭터 특징 우선)', value=True)
                 canvas_args = []
-                tab = 'img2img' if is_img2img else 'txt2img'
-                with gr.Accordion('영역 마스크 (M=A 빨강, B 파랑, C 초록, D 노랑, E 하늘, F 보라)', open=False):
-                    gr.Markdown('1) **빈 캔버스 만들기** (현재 가로/세로 크기) 또는 **마지막 결과를 밑그림으로**. '
-                                '2) 붓 색을 골라 캐릭터마다 칠하기 (**지우개** 또는 Shift를 누른 채로 지우기). '
-                                '3) 프롬프트에 `<rgn M=A>` ... `</rgn>`, `<rgn M=B>` ... 처럼 쓰기. '
-                                '얼굴·머리·몸통은 넉넉히, 맞닿는 곳과 배경은 비워 두기.')
+                with gr.Accordion('영역 마스크', open=False, elem_classes=['rgn-mask']):
                     try:
                         from modules_forge.forge_canvas.canvas import ForgeCanvas
-                        canvas = ForgeCanvas(height=420, scribble_color=MASK_COLORS[0][1], scribble_width=40,
-                                             scribble_alpha=55, scribble_alpha_fixed=True,
-                                             scribble_softness_fixed=True, numpy=True,
-                                             elem_id=f'rgn_mask_{tab}')
+                        with gr.Row(elem_classes=['rgn-actions']):
+                            blank = gr.Button('빈 캔버스', size='sm', variant='secondary')
+                            guide = gr.Button('마지막 결과 불러오기', size='sm', variant='secondary')
+                            auto = gr.Button('자동 마스크', size='sm', variant='secondary')
+                        # Colours and the eraser live in the canvas toolbar (javascript/).
+                        canvas = ForgeCanvas(height=420, scribble_color=MASK_COLORS[0][1], scribble_color_fixed=True,
+                                             scribble_width=40, scribble_alpha=55, scribble_alpha_fixed=True,
+                                             scribble_softness_fixed=True, numpy=True, elem_id=f'rgn_mask_{tab}')
                         canvas_args = [canvas.background, canvas.foreground]
-                        with gr.Row():
-                            blank = gr.Button('빈 캔버스 만들기', size='sm')
-                            # Brush opacity 0 makes Forge's canvas erase; any Brush button restores it.
-                            set_alpha = ("const a = document.getElementById('scribbleAlpha_%s');"
-                                         " if (a) { a.value = %d; a.dispatchEvent(new Event('input', {bubbles: true})); }"
-                                         " const i = document.getElementById('scribbleIndicator_%s');"
-                                         " if (i) { i.style.border = '%s'; }")
-                            for letter, color, _ in MASK_COLORS:
-                                btn = gr.Button(f'붓 {letter} {MASK_NAMES_KO.get(letter, "")}'.strip(), size='sm')
-                                btn.click(fn=None, inputs=[], outputs=[], js=(
-                                    "() => { const c = document.getElementById('scribbleColor_%s');"
-                                    " if (c) { c.value = '%s'; c.dispatchEvent(new Event('input', {bubbles: true})); } "
-                                    % (canvas.uuid, color.lower())
-                                    + set_alpha % (canvas.uuid, 55, canvas.uuid, '1px solid') + " }"))
-                            eraser = gr.Button('지우개', size='sm')
-                            eraser.click(fn=None, inputs=[], outputs=[],
-                                         js="() => { " + set_alpha % (canvas.uuid, 0, canvas.uuid, '2px dotted') + " }")
-                        guide = gr.Button('마지막 결과를 밑그림으로', size='sm')
+                        legend = ''.join(f'<span class="rgn-chip" style="--rgn-color:{color}">{letter}</span>'
+                                         for letter, color, _ in MASK_COLORS)
+                        gr.HTML(f'<div class="rgn-help">{legend}<span>캔버스에 마우스를 올리면 위쪽 도구모음에서 색과 지우개를 '
+                                '고를 수 있어요 (Shift = 지우개). <b>자동 마스크</b>는 캔버스의 그림, 없으면 마지막 결과에서 '
+                                '인물을 찾아 왼쪽부터 A, B, C… 로 칠해요. 프롬프트에는 <code>&lt;rgn M=A&gt;</code> … '
+                                '<code>&lt;/rgn&gt;</code> 처럼 연결하고, 얼굴·몸통은 넉넉히, 맞닿는 곳과 배경은 비워 두세요.'
+                                '</span></div>')
                         hidden_w = gr.Number(value=1216, visible=False)
                         hidden_h = gr.Number(value=832, visible=False)
                         # Read the live Width/Height from the page so the canvas always matches them.
@@ -902,7 +1425,44 @@ if scripts is not None:
                                 return _blank(w, h)
                             return np.array(img.convert('RGB')), None
 
+                        def _auto(current):
+                            import numpy as np
+                            from PIL import Image
+                            img = None
+                            # A picture already on the canvas (dropped/uploaded or a guide) wins;
+                            # a blank white canvas does not count.
+                            if isinstance(current, np.ndarray) and current.ndim == 3 and current.size \
+                                    and current[..., :3].min() < 250:
+                                img = Image.fromarray(np.ascontiguousarray(current[..., :3]).astype(np.uint8))
+                            if img is None:
+                                img = _last_result.get(tab)
+                            if img is None:
+                                msg = '캔버스에 그림을 넣거나 먼저 한 장 생성해 주세요.'
+                                print(f'{PREFIX} auto mask: {msg}')
+                                gr.Warning(msg)
+                                return gr.update(), gr.update()
+                            missing = missing_auto_models()
+                            if missing:
+                                # First use: fetch the models (about 175 MB) once.
+                                print(f'{PREFIX} auto mask: downloading {", ".join(missing)}')
+                                gr.Info('자동 마스크 모델을 처음 한 번 받는 중이에요 (약 175MB). 잠시만 기다려 주세요.')
+                                failed = download_auto_models(missing)
+                                if failed:
+                                    gr.Warning('모델 일부를 받지 못했어요. 있는 모델로 진행해요. 자세한 내용은 콘솔을 확인해 주세요.')
+                            try:
+                                bg, fg, msg = auto_mask_canvas(img)
+                            except Exception as e:
+                                msg = f'자동 마스크 실패: {type(e).__name__}: {e}'
+                                print(f'{PREFIX} {msg}')
+                                gr.Warning(msg)
+                                return np.array(img.convert('RGB')), None
+                            print(f'{PREFIX} auto mask: {msg}')
+                            if fg is None:
+                                gr.Warning(msg)
+                            return bg, fg
+
                         blank.click(fn=_blank, inputs=[hidden_w, hidden_h], outputs=[canvas.background, canvas.foreground], js=read_size)
+                        auto.click(fn=_auto, inputs=[canvas.background], outputs=[canvas.background, canvas.foreground])
                         guide.click(fn=_guide, inputs=[hidden_w, hidden_h], outputs=[canvas.background, canvas.foreground], js=read_size)
                     except Exception as e:
                         print(f'{PREFIX} mask canvas unavailable: {e}')
