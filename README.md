@@ -398,7 +398,24 @@ the tall girl on the left gently pats the head of the small girl on the right
 
 이 예제처럼 마스크는 캐릭터의 위치뿐 아니라 크기 차이와 상호작용이 이루어지는 공간을 고려해 작성하는 것이 좋습니다.
 
-### 8. 자동 마스크 사용 예시 1
+### 8. 자동 박스 사용 예시
+
+| 박스 | 생성 결과 |
+|---|---|
+| ![자동 박스](images/08_auto_box_boxes.webp) | ![나란히 선 세 명](images/08_auto_box.webp) |
+
+나란히 서 있는 간단한 구도는 박스로 충분합니다. 2번 예제의 그림을 깔고 **자동 박스**를 눌러 만든 박스를 그대로 사용했습니다. 박스는 서로 겹치지 않고 사람 사이에서 나뉩니다.
+
+공통 프롬프트에는 누가 왼쪽, 가운데, 오른쪽에 서는지 적어 박스 순서와 맞췄습니다.
+
+```text
+3girls, fully clothed, standing side by side, looking at viewer, upper body, amusement park, ferris wheel, blue sky, day, the red-haired girl stands on the left, the pink-haired girl stands in the middle, the blue-haired girl stands on the right, all three heads at the same height,
+<rgn M=A> <lora:kana_arima_anima_xipa:1> @kana_arima, arima kana, 1girl, red hair, red eyes, short hair, bob cut, inverted bob, blunt bangs, no pupils, black beret, beige knit sweater, red plaid skirt, waving, open mouth, smile </rgn>
+<rgn M=B> <lora:Gotoubun-Nakano-Nino-Anima-3:0.9> Gotoubun-Nakano-Nino-Short, 1girl, magenta-pink bob haircut, blunt bangs, two side up with black butterfly-wing hair ribbons, blue eyes, open grey cardigan, white collared shirt, light green pleated skirt, hands on own hips, smug, closed mouth </rgn>
+<rgn M=C> <lora:hadou nejire timeskip_anima:0.9> nejiredrills, 1girl, blue eyes, blue hair, very long hair, hair drills, twin drills, white blouse, long navy blue skirt, holding ice cream cone, happy, smile </rgn>
+```
+
+### 9. 자동 마스크 사용 예시 1
 
 | 마스크 | 생성 결과 |
 |---|---|
@@ -414,7 +431,7 @@ the tall girl on the left gently pats the head of the small girl on the right
 <rgn M=B> <lora:kana_arima_anima_xipa:1> @kana_arima, arima kana, 1girl, red hair, red eyes, short hair, bob cut, inverted bob, blunt bangs, no pupils, @kana_uniform, school uniform, blue jacket, red bow, white collared shirt, grey pleated skirt, white socks, brown loafers, on another's back, arms around neck, blush, embarrassed </rgn>
 ```
 
-### 9. 자동 마스크 사용 예시 2
+### 10. 자동 마스크 사용 예시 2
 
 | 마스크 | 생성 결과 |
 |---|---|
@@ -429,7 +446,7 @@ the tall girl on the left gently pats the head of the small girl on the right
 <rgn M=B> <lora:Gotoubun-Nakano-Nino-Anima-3:0.9> Gotoubun-Nakano-Nino-Short, magenta-pink bob haircut, blunt bangs, two side up with black butterfly-wing hair ribbons, blue eyes, open grey cardigan over grey blazer with white trim, untucked white collared shirt, light green pleated miniskirt, open mouth, smile, running towards viewer </rgn>
 ```
 
-8번과 9번은 앞의 예제와 설정이 다릅니다. 공통 비율 0.15, 경계 부드럽게 0.02(기본값)로 832x1216에서 생성한 뒤 Hires. fix로 1.5배 키웠습니다. 품질·작가·체형 태그와 화풍 LoRA, 네거티브 프롬프트는 위 프롬프트에서 생략했으므로, 그대로 넣으면 그림체가 다르게 나옵니다.
+8~10번은 앞의 예제와 설정이 다릅니다. 공통 비율 0.15, 경계 부드럽게 0.02(기본값)로 생성한 뒤(8번은 1216x832, 9번과 10번은 832x1216) Hires. fix로 1.5배 키웠습니다. 품질·작가·체형 태그와 화풍 LoRA, 네거티브 프롬프트는 위 프롬프트에서 생략했으므로, 그대로 넣으면 그림체가 다르게 나옵니다.
 
 ## 알아 둘 점
 
