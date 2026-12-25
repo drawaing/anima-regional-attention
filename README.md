@@ -55,7 +55,7 @@ Regional Attention은 프롬프트 내부에서 `<rgn ...> ... </rgn>` 태그를
 <rgn M=B> <lora:오른쪽캐릭터:1> 오른쪽 캐릭터 설명 </rgn>
 ```
 
-`M=A`, `M=B`의 위치는 **Anima Regional Attention** 메뉴의 **박스** 탭이나 **마스크** 탭에서 정합니다. 가장 간단한 방법은 박스 탭에서 **2명**을 누르는 것으로, 이미지를 절반씩 나누어 왼쪽에 A, 오른쪽에 B를 배치합니다.
+`M=A`, `M=B`의 위치는 **Anima Regional Attention** 메뉴의 **박스** 탭이나 **마스크** 탭에서 정합니다. **대부분의 구도에는 마스크를 권합니다.** 사람 모양대로 칠할 수 있어, 캐릭터가 겹치거나 서로 닿아도 특징이 덜 섞입니다. 나란히 서 있는 정도의 간단한 구도라면 박스 탭에서 **2명**을 누르는 것이 가장 빠릅니다. 이미지를 절반씩 나누어 왼쪽에 A, 오른쪽에 B를 배치합니다.
 
 화면에서 배치하는 대신 `<rgn RW=0@0.5>`, `<rgn RW=0.5@1>`처럼 숫자로 직접 적을 수도 있습니다.
 
@@ -65,8 +65,7 @@ Regional Attention은 프롬프트 내부에서 `<rgn ...> ... </rgn>` 태그를
 |---|---|---|
 | `RW=a@b` | 이미지의 가로 영역을 지정합니다. 0은 왼쪽 끝, 1은 오른쪽 끝을 의미합니다. | `0@1` |
 | `RH=a@b` | 이미지의 세로 영역을 지정합니다. 0은 위쪽 끝, 1은 아래쪽 끝을 의미합니다. | `0@1` |
-| `S=값` | 해당 영역에 작성한 프롬프트의 영향력을 조정합니다. | `1` |
-| `Z=값` | 영역이 겹친 곳을 누가 차지할지 정합니다. 값이 큰 쪽이 가져갑니다. 박스를 쓰면 쌓은 순서로 자동 지정되므로 적지 않아도 됩니다. | `0` |
+| `Z=값` | 영역이 겹친 곳을 누가 차지할지 정합니다. 값이 큰 쪽이 가져갑니다. 박스는 쌓은 순서로 자동 지정되므로 보통 적지 않아도 되고, 직접 적으면 적은 값이 우선합니다. | `0` |
 | `M=A~F` | 켜진 탭의 박스 또는 마스크 색상을 해당 영역과 연결합니다. | 없음 |
 
 사용 시 주의할 사항도 있습니다.
@@ -120,7 +119,7 @@ Regional Attention은 프롬프트 내부에서 `<rgn ...> ... </rgn>` 태그를
 |---|---|---|
 | **모양** | 색깔마다 네모 하나 | 자유롭게 |
 | **겹친 곳** | 위에 쌓인 박스가 차지 | 칠한 색이 차지 |
-| **맞는 구도** | 나란히 서기, 마주 보기, 가벼운 포옹 | 업기, 안기처럼 몸이 얽히는 자세 |
+| **맞는 구도** | 나란히 서기처럼 간단한 구도 | 그 밖의 대부분. 특히 손잡기, 포옹, 업기처럼 닿거나 겹치는 자세 |
 
 박스 탭의 사용법은 다음과 같습니다.
 
@@ -198,7 +197,9 @@ Regional Attention은 프롬프트 내부에서 `<rgn ...> ... </rgn>` 태그를
 
 ## 겹치는 캐릭터 배치하기
 
-뒤에서 껴안기처럼 몸이 포개지는 구도에서는 박스를 겹쳐 놓는 편이 좋습니다. **뒷사람 박스를 크게 깔고, 그 위에 앞사람 박스를 올리세요.** 겹친 곳은 위에 있는 박스의 캐릭터가 차지하므로 두 캐릭터의 특징이 덜 섞입니다. 업기나 안기는 한 사람의 몸이 네모 하나로 나뉘지 않으므로 마스크를 쓰세요.
+몸이 겹치는 구도에는 마스크를 권합니다. 특히 업기나 안기는 한 사람의 몸이 네모 하나로 나뉘지 않으므로 마스크를 쓰세요.
+
+박스로 할 때는 **뒷사람 박스를 크게 깔고, 그 위에 앞사람 박스를 올리세요.** 겹친 곳은 위에 있는 박스의 캐릭터가 차지하므로 두 캐릭터의 특징이 덜 섞입니다.
 
 앞뒤 관계와 자세 자체는 공통 프롬프트가 정합니다. `the blonde girl stands behind the red-haired girl`처럼 누가 앞에 있는지 함께 적어 주세요.
 
@@ -388,6 +389,39 @@ the tall girl on the left gently pats the head of the small girl on the right
 또한 파란색 영역을 상대적으로 작고 낮게 지정해 키 차이를 구현했으며, 두 캐릭터가 상호작용하는 손이 지나가는 중앙 부분은 마스크에서 제외했습니다.
 
 이 예제처럼 마스크는 캐릭터의 위치뿐 아니라 크기 차이와 상호작용이 이루어지는 공간을 고려해 작성하는 것이 좋습니다.
+
+### 8. 자동 마스크로 업기
+
+| 마스크 | 생성 결과 |
+|---|---|
+| ![업기 마스크](images/08_piggyback_mask.webp) | ![업기](images/08_piggyback.webp) |
+
+한 사람이 다른 사람을 업으면 두 몸이 앞뒤로 얽혀 네모로는 나눌 수 없습니다. 이 예제는 **자동 마스크**로 영역을 만들었습니다. 이렇게 나누면 앞사람의 슈트와 뒷사람의 교복이 섞이지 않습니다.
+
+공통 프롬프트에는 누가 업는지뿐 아니라 **두 머리가 어디에 있는지**도 적었습니다. 마스크에 칠한 머리 위치와 맞아야 캐릭터가 뒤바뀌지 않습니다.
+
+```text
+2girls, fully clothed, piggyback, carrying person, street, sunset, outdoors, cowboy shot, the girl in front walks and carries the other girl on her back, the girl in front tilts her head to the left, the girl on her back leans in from the right with her arms around her neck and puts her face next to hers, a little higher
+<rgn M=A> <lora:hadou nejire timeskip_anima:0.9> nejiredrills, 1girl, blue eyes, blue hair, very long hair, hair drills, twin drills, nejiresuit, bodysuit, superhero, walking, carrying another on back, smile </rgn>
+<rgn M=B> <lora:kana_arima_anima_xipa:1> @kana_arima, arima kana, 1girl, red hair, red eyes, short hair, bob cut, inverted bob, blunt bangs, no pupils, @kana_uniform, school uniform, blue jacket, red bow, white collared shirt, grey pleated skirt, white socks, brown loafers, on another's back, arms around neck, blush, embarrassed </rgn>
+```
+
+### 9. 자동 마스크로 손잡고 달리기
+
+| 마스크 | 생성 결과 |
+|---|---|
+| ![달리기 마스크](images/09_run_mask.webp) | ![손잡고 달리기](images/09_run.webp) |
+
+이 예제도 **자동 마스크**를 사용했습니다. 앞사람 영역은 크고 뒷사람 영역은 작아 앞뒤 거리감이 살아납니다. 누가 앞에 있고 누가 손을 잡아끄는지는 공통 프롬프트에 문장으로 적었습니다.
+
+```text
+2girls, holding hands, running, from front, full body, cherry blossoms, petals, street, spring,
+(both girls running toward the viewer:1.6), (the pink-haired girl with blue eyes on the right is on foreground and pulls the red-haired girl on the left grabbing hand in the distance:1.3),
+<rgn M=A> <lora:kana_arima_anima_xipa:1> @kana_arima, arima kana, red hair, red eyes, short hair, bob cut, inverted bob, blunt bangs, no pupils, ribbon, black beret, off-shoulder knit sweater, plaid skirt, surprised, open mouth, sweatdrop, (facing viewer:1.3), from front, running towards viewer </rgn>
+<rgn M=B> <lora:Gotoubun-Nakano-Nino-Anima-3:0.9> Gotoubun-Nakano-Nino-Short, magenta-pink bob haircut, blunt bangs, two side up with black butterfly-wing hair ribbons, blue eyes, open grey cardigan over grey blazer with white trim, untucked white collared shirt, light green pleated miniskirt, open mouth, smile, running towards viewer </rgn>
+```
+
+8번과 9번은 앞의 예제와 설정이 다릅니다. 공통 비율 0.15, 경계 부드럽게 0.02(기본값)로 832x1216에서 생성한 뒤 Hires. fix로 1.5배 키웠습니다. 품질·작가·체형 태그와 화풍 LoRA, 네거티브 프롬프트는 위 프롬프트에서 생략했으므로, 그대로 넣으면 그림체가 다르게 나옵니다.
 
 ## 알아 둘 점
 
