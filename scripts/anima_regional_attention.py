@@ -20,10 +20,11 @@ Syntax (in the positive prompt):
 
 RW/RH are horizontal/vertical ranges in 0..1 (default 0@1), S is strength
 (default 1), Z is the layer order (default 0; where regions overlap, a higher
-Z takes its share first and lower Z regions get only what is left), M is a
-mask colour painted on the UI canvas (A=red, B=blue, C=green, D=yellow, E=cyan, F=magenta, or
-1..6); the region then follows that painted shape (multiplied with RW/RH
-when they are also given). The blocks are removed from the global prompt. Because the tag
+Z takes its share first and lower Z regions get only what is left; boxes made in
+the UI are layered by their stacking order unless the prompt sets Z), M is a
+position made in the UI (A=red, B=blue, C=green, D=yellow, E=cyan, F=magenta, or
+1..6): a box or a painted mask colour, whichever tab is open. The region then
+follows that shape (intersected with RW/RH when they are also given). The blocks are removed from the global prompt. Because the tag
 has no ':' right after the name, Forge's extra-network parser ignores it.
 """
 
@@ -31,6 +32,7 @@ import glob
 import os
 import re
 import threading
+import traceback
 
 import torch
 
@@ -49,6 +51,12 @@ MASK_COLORS = [('A', '#FF3030', 0.0), ('B', '#3060FF', 228.0), ('C', '#30D040', 
 MASK_SLOTS = len(MASK_COLORS)
 MASK_NAMES_KO = {'A': '빨강', 'B': '파랑', 'C': '초록', 'D': '노랑', 'E': '하늘', 'F': '보라'}
 VERSION = '0.6'
+DEFAULT_BASE = 0.15  # share of the common prompt inside regions
+DEFAULT_FEATHER = 0.02  # edge blur, share of the long side
+# Forge remembers slider values in ui-config.json by label, so changed defaults
+# would never reach people who already have the extension. This invisible label
+# suffix makes a new key; add one more space whenever the defaults change.
+DEFAULTS_KEY = ' '
 
 _BLOCK_RE = re.compile(r'<rgn(\s[^<>]*)?>(.*?)</rgn\s*>', re.IGNORECASE | re.DOTALL)
 _STRAY_TAG_RE = re.compile(r'</?rgn\b[^<>]*>', re.IGNORECASE)
@@ -148,6 +156,7 @@ def parse_regions(prompt):
             'y': _parse_range(opts.get('RH')),
             'strength': strength,
             'z': z,
+            'z_set': 'Z' in opts,
             'm': mask_slot,
             'mask': None,
             'text': text,
@@ -161,6 +170,54 @@ def parse_regions(prompt):
     stripped = re.sub(r'\s*,\s*(,\s*)+', ', ', stripped)
     stripped = re.sub(r'[ \t]+', ' ', stripped).strip().strip(',').strip()
     return stripped, regions
+
+
+def parse_layout(text):
+    """UI position state -> (mode, {slot: ((x0, x1), (y0, y1))}).
+
+    'box A=0@0.5/0@1 B=0.5@1/0@1' or 'mask ...': the open tab, then every box as
+    RW/RH ranges, from back to front. The infotext holds the same string without
+    the leading mode.
+    """
+    mode, boxes = 'box', {}
+    for part in str(text or '').strip().strip('"').split():
+        if part in ('box', 'mask'):
+            mode = part
+            continue
+        name, _, ranges = part.partition('=')
+        slot = _parse_mask_slot(name)
+        rw, _, rh = ranges.partition('/')
+        if not slot or not _RANGE_RE.match(rw) or not _RANGE_RE.match(rh):
+            continue
+        try:
+            x, y = _parse_range(rw), _parse_range(rh)
+        except ValueError:
+            continue
+        if x[1] > x[0] and y[1] > y[0]:
+            boxes.pop(slot, None)  # a repeated letter counts where it comes last
+            boxes[slot] = (x, y)
+    return mode, boxes
+
+
+def format_boxes(boxes):
+    """{slot: ((x0, x1), (y0, y1))} -> 'A=0@0.5/0@1 B=0.5@1/0@1' (no commas, so infotext stays plain)."""
+    return ' '.join(f'{MASK_COLORS[slot - 1][0]}={x[0]:g}@{x[1]:g}/{y[0]:g}@{y[1]:g}'
+                    for slot, (x, y) in boxes.items())
+
+
+def _intersect(a, b):
+    lo, hi = max(a[0], b[0]), min(a[1], b[1])
+    return (lo, max(lo, hi))
+
+
+def layout_from_info(params):
+    """Infotext -> position state for the UI, or None to leave it alone."""
+    if not isinstance(params, dict):
+        return None
+    if params.get('Regional Attn boxes'):
+        boxes = parse_layout(params['Regional Attn boxes'])[1]
+        return f'box {format_boxes(boxes)}' if boxes else None
+    return 'mask' if params.get('Regional Attn mask') else None
 
 
 def _valid_region(r):
@@ -237,6 +294,31 @@ def encode_mask_info(masks, long_side=128):
     return f'{w}x{h}|{w2}x{h2}|{data}'
 
 
+def _smooth_upscale_labels(labels, h, w, sigma=1.2):
+    """Small label map -> [h, w] label map with round edges instead of blocks.
+
+    Each label is blurred by `sigma` cells and enlarged on its own, then every
+    pixel takes the strongest one, so colours never mix into a third.
+    """
+    import numpy as np
+    small = torch.from_numpy(labels.astype(np.int64))
+    d = torch.arange(-5, 6, dtype=torch.float32)
+    k = torch.exp(-d ** 2 / (2.0 * sigma ** 2))
+    k = (k[:, None] * k[None, :] / k.sum() ** 2)[None, None]
+    best = full = None
+    for i in small.unique().tolist():
+        m = (small == i).float()[None, None]
+        m = torch.nn.functional.conv2d(torch.nn.functional.pad(m, (5,) * 4, mode='replicate'), k)
+        m = torch.nn.functional.interpolate(m, size=(h, w), mode='bilinear', align_corners=False)[0, 0]
+        if best is None:
+            best, full = m, torch.full((h, w), i, dtype=torch.uint8)
+        else:
+            win = m > best
+            full[win] = i
+            best = torch.maximum(best, m)
+    return full.numpy()
+
+
 def decode_mask_info(text):
     """Infotext string -> (canvas RGB background, RGBA foreground strokes) as numpy, or None."""
     import base64
@@ -249,9 +331,7 @@ def decode_mask_info(text):
         labels = np.frombuffer(zlib.decompress(base64.b64decode(data)), dtype=np.uint8).reshape(h2, w2)
     except Exception:
         return None
-    ys = (np.arange(h) * h2 // h).clip(0, h2 - 1)
-    xs = (np.arange(w) * w2 // w).clip(0, w2 - 1)
-    full = labels[ys][:, xs]
+    full = _smooth_upscale_labels(labels, h, w)
     fg = np.zeros((h, w, 4), np.uint8)
     for i, (_, color, _) in enumerate(MASK_COLORS):
         sel = full == i + 1
@@ -292,6 +372,23 @@ AUTO_SAM_MODELS = (
 )
 AUTO_SPINE = 1.5  # face sizes from a face toward its body
 AUTO_GROW = 0.07  # room around people, share of the long side
+# A character turns into someone else when their head lands outside their region,
+# and a new picture never puts it exactly where the old one did.
+# Auto mask: head sizes around each head that go to the nearest head, taken from
+# empty background and from other people's bodies (more there would mix clothes).
+AUTO_HEAD_ZONE = 1.4
+AUTO_HEAD_ZONE_BODY = 0.8
+# Auto box: head sizes of room kept above and beside each head.
+AUTO_HEAD_ROOM = (0.75, 0.3)
+# Auto box: bodies overlapping sideways by at most this share of the narrower one
+# stand apart, so their boxes meet between them instead of overlapping.
+AUTO_APART = 0.25
+# Someone carrying a friend on their back, in head sizes: how much lower their
+# head is at least, how far it is from the middle of both bodies at most, and how
+# wide a torso is kept for them.
+AUTO_CARRY_DROP = 0.25
+AUTO_CARRY_OFF = 0.8
+AUTO_CARRY_TORSO = 1.2
 AUTO_SMOOTH = 0.1  # blur size that rounds regions into blobs, share of the long side
 AUTO_MIN_FACE = 0.4  # faces smaller than this share of the biggest are background people
 AUTO_BACK_CONF = 0.5  # faceless person cutout this sure counts as someone seen from behind
@@ -325,9 +422,8 @@ def _models_dir():
     return os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'models')
 
 
-def missing_auto_models():
+def missing_auto_models(groups=(AUTO_FACE_MODELS, AUTO_PERSON_MODELS, AUTO_BODY_MODELS, AUTO_SAM_MODELS)):
     """Names in AUTO_DOWNLOADS not found anywhere find_yolo_model looks."""
-    groups = (AUTO_FACE_MODELS, AUTO_PERSON_MODELS, AUTO_BODY_MODELS, AUTO_SAM_MODELS)
     return [g[0][0] for g in groups if g[0][0] in AUTO_DOWNLOADS and find_yolo_model(g[:1]) is None]
 
 
@@ -394,6 +490,9 @@ def find_yolo_model(models):
     return None
 
 
+_sam_lock = threading.Lock()
+
+
 def _sam(path):
     model = _yolo_cache.get(path)
     if model is None:
@@ -401,6 +500,11 @@ def _sam(path):
         from ultralytics import SAM
         model = _yolo_cache[path] = SAM(path)
     return model
+
+
+def has_ultralytics():
+    import importlib.util
+    return importlib.util.find_spec('ultralytics') is not None
 
 
 def _yolo_offline():
@@ -439,9 +543,24 @@ def sam_bodies(rgb, faces, bodies):
     # One person per call: prompting everyone at once returns mostly hair.
     model, bgr = _sam(path), np.ascontiguousarray(rgb[..., ::-1])
     masks = []
-    for box, pts, lab in zip(prompts, points, labels):
-        res = model(bgr, bboxes=[box], points=[pts], labels=[lab], verbose=False)[0]
-        masks.append(res.masks.data.cpu().numpy().any(0) if res.masks is not None else np.zeros((H, W), bool))
+    try:
+        # The predictor keeps its prompts between calls: two runs at once would
+        # take each other's and segment the whole picture instead.
+        with _sam_lock:
+            for box, pts, lab in zip(prompts, points, labels):
+                predictor = getattr(model, 'predictor', None)
+                if predictor is not None:
+                    # Left on when a run dies halfway; every later call would fail.
+                    predictor.segment_all = False
+                    predictor.prompts = {}
+                res = model(bgr, bboxes=[box], points=[pts], labels=[lab], verbose=False)[0]
+                masks.append(res.masks.data.cpu().numpy().any(0) if res.masks is not None else np.zeros((H, W), bool))
+    except Exception:
+        # SAM only refines the split: go on without it, with a fresh one next time.
+        print(f'{PREFIX} auto mask: SAM failed, going on without it')
+        traceback.print_exc()
+        _yolo_cache.pop(path, None)
+        return {}
     out = {}
     k = max(3, int(max(H, W) * 0.006)) | 1
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
@@ -479,6 +598,17 @@ def sam_bodies(rgb, faces, bodies):
                 if inter > 0.2 * min(out[i].sum(), out[j].sum()):
                     del out[i], out[j]
     return out
+
+
+def _auto_models_for_follow():
+    """Whether heads can be looked for while sampling; fetches the head model once."""
+    if not has_ultralytics():
+        print(f'{PREFIX} follow: ultralytics is not installed; regions stay fixed')
+        return False
+    missing = missing_auto_models((AUTO_FACE_MODELS,))
+    if missing:
+        download_auto_models(missing)
+    return find_yolo_model(AUTO_FACE_MODELS) is not None
 
 
 def _yolo(path):
@@ -581,6 +711,24 @@ def split_by_faces(faces, H, W, person=None, size_power=0.5, reach=3.5, owned=No
     return labels
 
 
+def _claim_heads(labels, faces, empty_zone, body_zone):
+    """Give the room around each head to the nearest head, in place.
+
+    Reaches `empty_zone` head sizes over background, `body_zone` over bodies.
+    """
+    import numpy as np
+    H, W = labels.shape
+    ys = np.arange(H, dtype=np.float32)[:, None]
+    xs = np.arange(W, dtype=np.float32)[None, :]
+    best = np.where(labels == 0, np.float32(empty_zone), np.float32(body_zone))
+    for i, (x1, y1, x2, y2) in enumerate(faces):
+        size = max(x2 - x1, y2 - y1, 1.0)
+        d = np.sqrt((xs - (x1 + x2) / 2.0) ** 2 + (ys - (y1 + y2) / 2.0) ** 2) / size
+        closer = d < best
+        best[closer] = d[closer]
+        labels[closer] = i + 1
+
+
 def _match_bodies(faces, boxes):
     """Map face index -> body box, for boxes that hold exactly one head.
 
@@ -612,6 +760,33 @@ def _overlap(a, b):
         return 0.0
     small = min((a[2] - a[0]) * (a[3] - a[1]), (b[2] - b[0]) * (b[3] - b[1]))
     return w * h / max(small, 1e-6)
+
+
+def _claim_torsos(labels, faces, boxes):
+    """Give the torso under two stacked heads to the lower one, in place.
+
+    Someone carrying a friend on their back stands under both heads, where the
+    nearest head is often the friend's. Only for pictures of two: in a group,
+    people behind a sofa or in a back row look the same but own their bodies.
+    `boxes` are the detected body boxes.
+    """
+    if len(faces) != 2:
+        return
+    paired = _pair_bodies(faces, boxes)
+    front = max((0, 1), key=lambda i: faces[i][1] + faces[i][3])
+    h, g, body = faces[front], faces[1 - front], paired.get(front)
+    if body is None:
+        return
+    s = max(h[2] - h[0], h[3] - h[1])
+    other = paired.get(1 - front, body)
+    cx = (min(body[0], other[0]) + max(body[2], other[2])) / 2.0
+    if not AUTO_CARRY_DROP * s < (h[1] + h[3] - g[1] - g[3]) / 2.0 < 1.5 * s \
+            or not body[0] < (g[0] + g[2]) / 2.0 < body[2] \
+            or abs(cx - (h[0] + h[2]) / 2.0) > AUTO_CARRY_OFF * s:
+        return  # side by side, or dancing: the bodies stand apart
+    half = AUTO_CARRY_TORSO * s / 2.0
+    part = labels[int(h[3]):int(body[3]) + 1, max(int(cx - half), 0):int(cx + half) + 1]
+    part[part == 2 - front] = front + 1
 
 
 def auto_mask_canvas(image, max_regions=MASK_SLOTS):
@@ -683,7 +858,7 @@ def auto_mask_canvas(image, max_regions=MASK_SLOTS):
         standins.append(((cx - half, cy - half, cx + half, cy + half), m))
     faces += [b for b, _ in standins]
     if not faces:
-        return rgb, None, '얼굴을 찾지 못했어요. 직접 칠해 주세요.'
+        return rgb, None, '얼굴을 찾지 못했어요. 직접 지정해 주세요.'
     faces = sorted(faces, key=size, reverse=True)[:max_regions]
     faces.sort(key=lambda b: center(b)[0])  # A, B, C ... from the left
 
@@ -767,12 +942,14 @@ def auto_mask_canvas(image, max_regions=MASK_SLOTS):
             person &= near > 0
 
     labels = split_by_faces(faces, H, W, person, owned=owned, bodies=bodies)
+    _claim_torsos(labels, faces, [box for box, _ in boxes])
     if AUTO_SMOOTH > 0:
         # Round everything into soft blobs, like a quick hand-painted mask:
         # each pixel takes whichever label (or empty) dominates around it.
         ks = max(3, int(max(H, W) * AUTO_SMOOTH)) | 1
         votes = [cv2.GaussianBlur((labels == i).astype(np.float32), (ks, ks), 0) for i in range(len(faces) + 1)]
         labels = np.argmax(np.stack(votes), 0).astype(np.uint8)
+    _claim_heads(labels, faces, AUTO_HEAD_ZONE, AUTO_HEAD_ZONE_BODY)
     fg = np.zeros((H, W, 4), np.uint8)
     for i, (_, color, _) in enumerate(MASK_COLORS[:len(faces)]):
         sel = labels == i + 1
@@ -785,7 +962,149 @@ def auto_mask_canvas(image, max_regions=MASK_SLOTS):
     return rgb, fg, msg + ' 겹친 곳은 대충 나뉘니 붓으로 고쳐 주세요.'
 
 
-_INFO_RE = re.compile(r'(base|feather|prepend|ramp|ramp_lora)=([^,\s%]+)')
+def _heads(res, min_size=AUTO_MIN_FACE):
+    """Detected heads, most confident first, without doubles and background extras."""
+    found = []
+    # The head model sometimes boxes a head twice, once with its horns or hat.
+    for b, _ in sorted(zip(res.boxes.xyxy.cpu().numpy().tolist(), res.boxes.conf.cpu().numpy().tolist()),
+                       key=lambda bc: -bc[1]):
+        if all(_overlap(b, k) < 0.6 for k in found):
+            found.append(b)
+    big = max((max(b[2] - b[0], b[3] - b[1]) for b in found), default=0)
+    return [b for b in found if max(b[2] - b[0], b[3] - b[1]) >= min_size * big]
+
+
+def _pair_bodies(heads, bodies):
+    """Map head index -> body box, also when boxes hold several heads.
+
+    Someone hugging a friend from behind has both heads in their box: each
+    head goes to the box it sits at the top middle of.
+    """
+    pairs = []
+    for i, h in enumerate(heads):
+        for j, b in enumerate(bodies):
+            if _overlap_head(h, b) >= 0.6:
+                w, t = max(b[2] - b[0], 1.0), max(b[3] - b[1], 1.0)
+                off = max(h[1] - b[1], 0.0) / t + 0.3 * abs((h[0] + h[2] - b[0] - b[2]) / 2.0) / w
+                pairs.append((off, i, j))
+    out, used = {}, set()
+    for _, i, j in sorted(pairs):
+        if i not in out and j not in used:
+            out[i] = bodies[j]
+            used.add(j)
+    return out
+
+
+def _clear_head(box, own, other):
+    """Shrink the front `box` so it leaves `other`, the head of someone behind, visible.
+
+    Cuts the side that costs the least area while keeping its `own` head; heads
+    pressed together are split halfway.
+    """
+    if _overlap_head(other, box) <= 0.05:
+        return box
+    x1, y1, x2, y2 = box
+    cuts = [(max(x1, other[2]), y1, x2, y2), (x1, y1, min(x2, other[0]), y2), (x1, max(y1, other[3]), x2, y2)]
+    cuts = [c for c in cuts if c[2] > c[0] and c[3] > c[1] and _overlap_head(own, c) >= 0.85]
+    if cuts:
+        return max(cuts, key=lambda c: (c[2] - c[0]) * (c[3] - c[1]))
+    a, b = (own[0] + own[2]) / 2.0, (other[0] + other[2]) / 2.0
+    c, d = (own[1] + own[3]) / 2.0, (other[1] + other[3]) / 2.0
+    if abs(a - b) >= abs(c - d):
+        mid = (a + b) / 2.0
+        return (x1, y1, min(x2, mid), y2) if a < b else (max(x1, mid), y1, x2, y2)
+    mid = (c + d) / 2.0
+    return (x1, max(y1, mid), x2, y2) if c > d else box
+
+
+def _split_apart(heads, bodies, boxes):
+    """End the boxes of people standing side by side between them, in place.
+
+    `bodies` and `boxes` map head index -> (x1, y1, x2, y2) before and after room
+    was added. Entangled people, whose bodies overlap more, keep their overlap.
+    """
+    for i in bodies:
+        for j in bodies:
+            (a, b), (p, q) = (heads[i], heads[j]), (bodies[i], bodies[j])
+            if a[0] + a[2] >= b[0] + b[2] or i == j:
+                continue  # i is the one on the left
+            if p[2] - q[0] > AUTO_APART * min(p[2] - p[0], q[2] - q[0]) or a[2] > b[0]:
+                continue
+            u, v = boxes[i], boxes[j]
+            if u[2] <= v[0] or min(u[3], v[3]) <= max(u[1], v[1]):
+                continue
+            cut = min(max((p[2] + q[0]) / 2.0, a[2]), b[0])
+            boxes[i] = (u[0], u[1], min(u[2], cut), u[3])
+            boxes[j] = (max(v[0], cut), v[1], v[2], v[3])
+
+
+def auto_boxes(image, max_regions=MASK_SLOTS, room=0.02, edge=0.04):
+    """PIL image -> ({slot: ((x0, x1), (y0, y1))} from back to front, message).
+
+    Only the head and body detectors run; nothing is cut out, so this is much
+    faster than the auto mask. Boxes may overlap: the last one is in front.
+    """
+    import numpy as np
+    W, H = image.size
+    bgr = np.ascontiguousarray(np.array(image.convert('RGB'))[..., ::-1])
+    head_path, body_path = find_yolo_model(AUTO_FACE_MODELS), find_yolo_model(AUTO_BODY_MODELS)
+    if head_path is None:
+        return {}, '얼굴/머리 모델을 찾지 못했어요. 인터넷 연결을 확인하고 다시 눌러 주세요.'
+    heads = _heads(_yolo(head_path)(bgr, conf=0.3, verbose=False)[0])
+    bodies = []
+    if body_path is not None:
+        bodies = _yolo(body_path)(bgr, conf=0.25, verbose=False)[0].boxes.xyxy.cpu().numpy().tolist()
+    if not heads:
+        return {}, '인물을 찾지 못했어요. 직접 지정해 주세요.'
+    heads = sorted(heads, key=lambda b: (b[0] - b[2]) * (b[3] - b[1]))[:max_regions]
+    heads.sort(key=lambda b: b[0] + b[2])  # A, B, C ... from the left
+    paired = _pair_bodies(heads, bodies)
+    # With heads close together, the lower one belongs to the person in front.
+    order = sorted(range(len(heads)), key=lambda i: heads[i][1] + heads[i][3])
+    boxes, placed = {}, {}
+    for rank, i in enumerate(order):
+        h = heads[i]
+        s = max(h[2] - h[0], h[3] - h[1])
+        cx = (h[0] + h[2]) / 2.0
+        b = paired.get(i) or (cx - s, h[1], cx + s, h[1] + 6.0 * s)
+        top, side = (k * s for k in AUTO_HEAD_ROOM)
+        b = (min(b[0] - room * W, h[0] - side), min(b[1] - room * H, h[1] - top),
+             max(b[2] + room * W, h[2] + side), max(b[3], h[3]) + room * H)
+        for k in order[:rank]:
+            b = _clear_head(b, h, heads[k])
+        placed[i] = b
+    _split_apart(heads, paired, placed)
+    for i, b in placed.items():
+        sides = []
+        for lo, hi in ((b[0] / W, b[2] / W), (b[1] / H, b[3] / H)):
+            sides.append((0.0 if lo < edge else round(lo, 3), 1.0 if hi > 1.0 - edge else round(hi, 3)))
+        boxes[i + 1] = tuple(sides)
+    return boxes, f'{len(boxes)}명 인식'
+
+
+def _image_to_url(image, long_side=1536):
+    """PIL image -> JPEG data URL for the backdrop of the box editor."""
+    import base64
+    from io import BytesIO
+    image = image.convert('RGB')
+    image.thumbnail((long_side, long_side))
+    buf = BytesIO()
+    image.save(buf, format='JPEG', quality=90)
+    return 'data:image/jpeg;base64,' + base64.b64encode(buf.getvalue()).decode('ascii')
+
+
+def _image_from_url(url):
+    import base64
+    from io import BytesIO
+
+    from PIL import Image
+    head, _, data = str(url or '').partition(',')
+    if not head.startswith('data:image/') or not data:
+        return None
+    return Image.open(BytesIO(base64.b64decode(data))).convert('RGB')
+
+
+_INFO_RE = re.compile(r'(base|feather|prepend|follow)=([^,\s%]+)')
 
 
 def info_settings(params):
@@ -794,16 +1113,16 @@ def info_settings(params):
     if not text:
         return None
     found = dict(_INFO_RE.findall(str(text)))
-    out = {'enabled': True, 'ramp': 0.0, 'ramp_lora': True}
-    for k in ('base', 'feather', 'ramp'):
+    out = {'enabled': True}
+    for k in ('base', 'feather'):
         if k in found:
             try:
                 out[k] = float(found[k])
             except ValueError:
                 pass
-    for k in ('prepend', 'ramp_lora'):
-        if k in found:
-            out[k] = found[k] == 'True'
+    if 'prepend' in found:
+        out['prepend'] = found['prepend'] == 'True'
+    out['follow'] = found.get('follow') == 'True'
     return out
 
 
@@ -876,46 +1195,137 @@ def lora_masks(regions, T, H, W, feather, device):
 
 
 # ---------------------------------------------------------------------------
+# Following people: regions move to where the picture puts each head
+# ---------------------------------------------------------------------------
+
+# Parts of the sampling at which regions are moved. Heads show in the preview
+# from about a quarter on, while characters can still change.
+FOLLOW_AT = (0.25, 0.36)
+FOLLOW_UNTIL = 0.5  # no first move later than this
+FOLLOW_CELL = 8  # pixels per cell of the maps used here
+
+
+def region_labels(regions, H, W):
+    """uint8 [H, W]: 0 = common prompt only, i + 1 = region i, the front one on overlaps."""
+    import numpy as np
+    shares = torch.stack(layered_shares([_region_rect(r, H, W, 0.0, 'cpu') for r in regions],
+                                        [float(r.get('z', 0.0)) for r in regions]))
+    best, index = shares.max(0)
+    return np.where(best.numpy() > 0.25, index.numpy() + 1, 0).astype(np.uint8)
+
+
+def match_heads(labels, heads, n):
+    """Head index for each of `n` regions, with the spot each head was expected at.
+
+    A region expects its head at its top. None when a head is missing or a
+    region has no place of its own.
+    """
+    import itertools
+    import numpy as np
+    if len(heads) < n:
+        return None
+    heads = sorted(heads, key=lambda b: (b[0] - b[2]) * (b[3] - b[1]))[:max(n, 7)]
+    size = float(np.mean([max(b[2] - b[0], b[3] - b[1]) for b in heads[:n]]))
+    spots = []
+    for i in range(n):
+        ys, xs = np.nonzero(labels == i + 1)
+        if not len(ys):
+            return None
+        top = int(ys.min())
+        spots.append((float(xs[ys <= top + size].mean()), top + size / 2.0, top))
+    centers = [((b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0) for b in heads]
+    cost = [[(x - cx) ** 2 + (y - cy) ** 2 for cx, cy in centers] for x, y, _ in spots]
+    order = min(itertools.permutations(range(len(heads)), n), key=lambda o: sum(cost[i][k] for i, k in enumerate(o)))
+    return [heads[k] for k in order], spots
+
+
+def follow_labels(labels, heads, zs):
+    """`labels` with every region moved along with its head, or None when unsure.
+
+    `heads` are boxes in cells, in any order; `zs` is each region's layer.
+    """
+    import numpy as np
+    n = len(zs)
+    found = match_heads(labels, heads, n)
+    if found is None:
+        return None
+    heads, spots = found
+    H, W = labels.shape
+    out = labels.copy()
+    for i in sorted(range(n), key=lambda k: zs[k]):  # front regions last
+        b, (x, y, top) = heads[i], spots[i]
+        dx = int(round((b[0] + b[2]) / 2.0 - x))
+        # A region from the top edge down says nothing about the head's height.
+        dy = 0 if top == 0 else int(round((b[1] + b[3]) / 2.0 - y))
+        ys, xs = np.nonzero(labels == i + 1)
+        ys, xs = ys + dy, xs + dx
+        ok = (ys >= 0) & (ys < H) & (xs >= 0) & (xs < W)
+        out[ys[ok], xs[ok]] = i + 1
+    _claim_heads(out, heads, AUTO_HEAD_ZONE, AUTO_HEAD_ZONE_BODY)
+    return out
+
+
+def _find_heads(image, H, W):
+    """Head boxes in cells of an [H, W] map, from a small blurry preview."""
+    import numpy as np
+    path = find_yolo_model(AUTO_FACE_MODELS)
+    if path is None:
+        return []
+    image = image.convert('RGB').resize((W * FOLLOW_CELL, H * FOLLOW_CELL))
+    bgr = np.ascontiguousarray(np.array(image)[..., ::-1])
+    return [[v / FOLLOW_CELL for v in b] for b in _heads(_yolo(path)(bgr, conf=0.2, verbose=False)[0])]
+
+
+def _follow_step(params):
+    """Sampler callback: move the regions once heads can be seen."""
+    follow = _state.get('follow')
+    if not _state['active'] or not follow or not follow['at']:
+        return
+    done = params.sampling_step / max(int(params.total_sampling_steps or 0), 1)
+    if done < follow['at'][0]:
+        return
+    if done > FOLLOW_UNTIL and not follow['moved']:
+        print(f'{PREFIX} follow: did not find everyone in time; regions stay where they were')
+        follow['at'] = []
+        return
+    try:
+        from modules.sd_samplers_common import approximation_indexes, sample_to_image
+        regions = [r for r, _ in _state['samples'][0]]
+        H, W = follow['size']
+        image = sample_to_image(params.x, 0, approximation_indexes.get('RGB', 2))
+        heads = _find_heads(image, H, W)
+        labels = follow_labels(follow['labels'], heads, follow['z'])
+        if labels is None:
+            return  # try again on the next step
+        for i, region in enumerate(regions):
+            region.update(x=(0.0, 1.0), y=(0.0, 1.0), z=0.0, mask=torch.from_numpy((labels == i + 1).astype('float32')))
+        _mask_cache.clear()
+        follow['moved'] = True
+        while follow['at'] and follow['at'][0] <= done:
+            follow['at'].pop(0)
+        changed = (labels != follow['labels']).mean() * 100
+        print(f'{PREFIX} follow: step {params.sampling_step}, {len(heads)} head(s), {changed:.0f}% of the picture changed region')
+    except Exception as e:
+        print(f'{PREFIX} follow failed, regions stay as they are: {type(e).__name__}: {e}')
+        follow['at'] = []
+
+
+# ---------------------------------------------------------------------------
 # Runtime state
 # ---------------------------------------------------------------------------
 
 _state = {
     'active': False,
     'samples': [],      # per batch sample: list of (region dict, context tensor)
-    'base': 0.2,
-    'feather': 0.03,
+    'base': DEFAULT_BASE,
+    'feather': DEFAULT_FEATHER,
     'lora_regions': [],  # regions (sample 0) that carry LoRAs, in order
-    'ramp': 0.0,         # first-pass ramp-in length, fraction of steps (0 = off)
-    'ramp_lora': True,   # ramp regional LoRA together with regional prompts
-    'hires': False,      # True while the Hires.fix pass samples
-    'factor': 1.0,       # current regional strength multiplier (0..1)
+    'follow': None,      # see _follow_step
 }
 
 
-def ramp_factor(step, total, ramp, hires=False):
-    """Regional strength for 0-based `step` of `total`: 0 -> 1 over the first `ramp` fraction."""
-    if hires or ramp <= 0.0 or total <= 0:
-        return 1.0
-    return max(0.0, min(1.0, (float(step) / float(total)) / float(ramp)))
-
-
-def _on_cfg_denoiser(params):
-    if not _state['active']:
-        return
-    try:
-        _state['factor'] = ramp_factor(int(params.sampling_step), int(params.total_sampling_steps),
-                                       _state['ramp'], _state['hires'])
-    except Exception:
-        _state['factor'] = 1.0
-
-
-try:
-    from modules import script_callbacks as _script_callbacks
-    _script_callbacks.on_cfg_denoiser(_on_cfg_denoiser, name='anima_regional_attention_ramp')
-except Exception:  # pragma: no cover - offline tests
-    pass
 _tls = threading.local()
-_last_result = {}  # tab -> last generated PIL image (guide for the mask canvas)
+_last_result = {}  # tab -> (images of the last generation as in the gallery, index of the first real one)
 _mask_cache = {}
 _hooks_installed = False
 
@@ -1052,9 +1462,6 @@ def _make_hook(module_name, kind):
     def hook(module, inputs, output):
         if not _state['active'] or not inputs:
             return output
-        lora_factor = _state['factor'] if _state['ramp_lora'] else 1.0
-        if lora_factor <= 0.0:
-            return output
         x = inputs[0]
         if not torch.is_tensor(x):
             return output
@@ -1103,7 +1510,7 @@ def _make_hook(module_name, kind):
                 u = up.to(device=x.device, dtype=x.dtype)
                 down._rgn_dev = (dev_key, d, u)
             _, d, u = down._rgn_dev
-            s_ = scale * weight * lora_factor
+            s_ = scale * weight
             if idx is None:
                 out_t = out_t + (torch.nn.functional.linear(torch.nn.functional.linear(xt, d), u) * s_).to(out_t.dtype)
             else:
@@ -1183,7 +1590,7 @@ def _blend_cross_attention(module, original_forward, x, context, rope_emb, trans
     if not cond_indices or sigmas is None:
         return out
     T, H, W = thw
-    if x.shape[1] != T * H * W or _state['factor'] <= 0.0:
+    if x.shape[1] != T * H * W:
         return out
     per_chunk = int(sigmas.shape[0]) if hasattr(sigmas, 'shape') and sigmas.ndim > 0 else 1
     samples = _state['samples']
@@ -1205,11 +1612,6 @@ def _blend_cross_attention(module, original_forward, x, context, rope_emb, trans
                                      _state['base'], _state['feather'], x.device)
             _mask_cache[key] = weights
         g_w, r_ws = weights
-        factor = _state['factor']
-        if factor < 1.0:
-            # Ramp-in: shrink every region share; the global prompt takes the rest.
-            r_ws = [r_w * factor for r_w in r_ws]
-            g_w = 1.0 - (1.0 - g_w) * factor
         idx = torch.tensor(rows, device=x.device, dtype=torch.long)
         x_rows = x.index_select(0, idx)
         blended = out.index_select(0, idx) * g_w.to(out.dtype)[None, :, None]
@@ -1289,8 +1691,7 @@ def _reset_state():
     _state['active'] = False
     _state['samples'] = []
     _state['lora_regions'] = []
-    _state['factor'] = 1.0
-    _state['hires'] = False
+    _state['follow'] = None
     _mask_cache.clear()
     remove_lora_hooks()
     _tls.warned = False
@@ -1332,18 +1733,27 @@ def _is_anima(p):
     return type(model).__name__ == 'Anima' or 'anima' in type(model).__module__.lower()
 
 
+def _layout_arg(args):
+    """(mode, boxes) from the position state, after the 4 regular args."""
+    return parse_layout(args[4] if len(args) > 4 else '')
+
+
 def _mask_args(args):
-    """(background, foreground) of the mask canvas, after the 6 regular args."""
-    extra = list(args[6:8]) + [None, None]
+    """(background, foreground) of the mask canvas, after the position state."""
+    extra = list(args[5:7]) + [None, None]
     return extra[0], extra[1]
 
 
+def _follow_arg(args):
+    """The last argument, after the canvas ones (which are missing without a canvas)."""
+    return len(args) > 5 and args[-1] is True
+
+
 def _script_args(args):
-    """(enabled, base, feather, prepend, ramp_fraction, ramp_lora); ramp given in % in the UI."""
-    defaults = [True, 0.2, 0.03, True, 0, True]
-    values = list(args[:6]) + defaults[len(args[:6]):]
-    enabled, base, feather, prepend, ramp, ramp_lora = values
-    return bool(enabled), float(base), float(feather), bool(prepend), max(0.0, min(1.0, float(ramp) / 100.0)), bool(ramp_lora)
+    """(enabled, base, feather, prepend)."""
+    defaults = [True, DEFAULT_BASE, DEFAULT_FEATHER, True]
+    enabled, base, feather, prepend = list(args[:4]) + defaults[len(args[:4]):]
+    return bool(enabled), float(base), float(feather), bool(prepend)
 
 
 # ---------------------------------------------------------------------------
@@ -1351,6 +1761,11 @@ def _script_args(args):
 # ---------------------------------------------------------------------------
 
 if scripts is not None:
+    try:
+        from modules import script_callbacks
+        script_callbacks.on_cfg_after_cfg(_follow_step)
+    except Exception as e:
+        print(f'{PREFIX} following people is unavailable: {e}')
 
     class Script(scripts.Script):
         _size = {}
@@ -1371,28 +1786,116 @@ if scripts is not None:
             with gr.Accordion('Anima Regional Attention', open=False, elem_id=f'rgn_panel_{tab}', elem_classes=['rgn-panel']):
                 with gr.Row(equal_height=True):
                     enabled = gr.Checkbox(label='사용', value=True, scale=0, min_width=90)
-                    gr.HTML('<div class="rgn-syntax"><code>&lt;rgn RW=0@0.5 RH=0@1 S=1 Z=0 M=A&gt;</code> 캐릭터 프롬프트 '
+                    gr.HTML('<div class="rgn-syntax"><code>&lt;rgn M=A&gt;</code> 캐릭터 프롬프트 '
                             '<code>&lt;lora:이름:1&gt;</code> <code>&lt;/rgn&gt;</code>'
                             f'<span class="rgn-version">v{VERSION}</span></div>')
                 with gr.Row():
-                    base = gr.Slider(label='공통 비율', minimum=0.0, maximum=1.0, step=0.05, value=0.2,
+                    base = gr.Slider(label='공통 비율' + DEFAULTS_KEY, minimum=0.0, maximum=1.0, step=0.05, value=DEFAULT_BASE,
                                      info='낮을수록 캐릭터 구분이 뚜렷해요')
-                    feather = gr.Slider(label='경계 부드럽게', minimum=0.0, maximum=0.15, step=0.01, value=0.03,
+                    feather = gr.Slider(label='경계 부드럽게' + DEFAULTS_KEY, minimum=0.0, maximum=0.15, step=0.01, value=DEFAULT_FEATHER,
                                         info='클수록 자연스럽지만 더 섞여요')
                 with gr.Row():
-                    ramp = gr.Slider(label='자세 먼저 잡기 (%)', minimum=0, maximum=60, step=5, value=0,
-                                     info='초반에 영역 효과를 서서히 켜요 (0 = 끔)')
-                    with gr.Column():
-                        prepend = gr.Checkbox(label='공통 프롬프트를 각 영역 앞에 붙이기', value=True)
-                        ramp_lora = gr.Checkbox(label='영역 로라도 서서히 켜기 (켜면 자세, 끄면 캐릭터 특징 우선)', value=True)
+                    prepend = gr.Checkbox(label='공통 프롬프트를 각 영역 앞에 붙이기', value=True)
+                    follow = gr.Checkbox(label='영역이 사람 따라가기 (실험)', value=False,
+                                         info='그리는 중에 얼굴을 찾아 영역을 그 자리로 옮겨요')
                 canvas_args = []
-                with gr.Accordion('영역 마스크', open=False, elem_classes=['rgn-mask']):
+                # Which tab is open and where the boxes are; written by javascript/.
+                layout = gr.Textbox(value='', visible=False, label='position state', elem_id=f'rgn_layout_{tab}')
+                layout.do_not_save_to_config = True
+                layout.change(fn=None, js=f"() => {{ window.rgnLayout && window.rgnLayout('{tab}'); }}")
+                # The gallery picture the user is looking at; filled in by the page on click.
+                gallery_index = gr.Number(value=-1, visible=False)
+                index_js = "typeof selected_gallery_index === 'function' ? selected_gallery_index() : -1"
+
+                def _current_image(index):
+                    images, first = _last_result.get(tab) or ([], 0)
+                    index = int(index if index is not None else -1)
+                    return images[index if 0 <= index < len(images) else first] if images else None
+
+                def _auto_ready(*groups):
+                    """Whether auto detection can run; fetches missing models on first use."""
+                    if not has_ultralytics():
+                        # Say so before fetching 175 MB of models that could not run.
+                        msg = ('자동 인식에 필요한 ultralytics가 설치되지 않았어요. --skip-install을 빼고 '
+                               'Forge를 다시 시작해 주세요. 그래도 안 되면 시작할 때 나온 콘솔 오류를 확인해 주세요.')
+                        print(f'{PREFIX} auto mask: {msg}')
+                        gr.Warning(msg)
+                        return False
+                    missing = missing_auto_models(*groups)
+                    if missing:
+                        # First use: fetch the models (about 175 MB) once.
+                        print(f'{PREFIX} auto mask: downloading {", ".join(missing)}')
+                        gr.Info('자동 인식 모델을 처음 한 번 받는 중이에요 (최대 약 175MB). 잠시만 기다려 주세요.')
+                        failed = download_auto_models(missing)
+                        if failed:
+                            gr.Warning('모델 일부를 받지 못했어요. 있는 모델로 진행해요. 자세한 내용은 콘솔을 확인해 주세요.')
+                    return True
+
+                def _run_auto(img):
+                    """PIL image -> (background, strokes or None), or None when it could not run."""
+                    if not _auto_ready():
+                        return None
+                    try:
+                        bg, fg, msg = auto_mask_canvas(img)
+                    except Exception as e:
+                        msg = f'자동 인식 실패: {type(e).__name__}: {e}'
+                        print(f'{PREFIX} {msg}')
+                        traceback.print_exc()
+                        gr.Warning(msg)
+                        return None
+                    print(f'{PREFIX} auto mask: {msg}')
+                    if fg is None:
+                        gr.Warning(msg)
+                    return bg, fg
+                gr.HTML('', elem_id=f'rgn_tabs_{tab}')
+                with gr.Column(elem_id=f'rgn_pane_box_{tab}'):
+                    with gr.Row(elem_classes=['rgn-actions']):
+                        gr.Button('빈 캔버스', size='sm', variant='secondary', elem_id=f'rgn_box_blank_{tab}')  # handled in javascript/
+                        box_guide = gr.Button('현재 이미지 불러오기', size='sm', variant='secondary')
+                        box_auto = gr.Button('자동 박스', size='sm', variant='secondary')
+                    # Picture behind the boxes, as a data URL; only a guide, never saved.
+                    backdrop = gr.Textbox(value='', visible=False, label='box backdrop', elem_id=f'rgn_backdrop_{tab}')
+                    backdrop.do_not_save_to_config = True
+                    backdrop.change(fn=None, js=f"() => {{ window.rgnBackdrop && window.rgnBackdrop('{tab}'); }}")
+
+                    def _box_guide(index):
+                        img = _current_image(index)
+                        if img is None:
+                            gr.Warning('아직 생성한 이미지가 없어요.')
+                            return gr.update()
+                        return _image_to_url(img)
+
+                    def _box_auto(current, index):
+                        img = _image_from_url(current) or _current_image(index)
+                        if img is None:
+                            gr.Warning('먼저 이미지를 한 장 생성해 주세요.')
+                            return gr.update(), gr.update()
+                        # The backdrop shows even when nobody is found.
+                        shown = gr.update() if current else _image_to_url(img)
+                        if not _auto_ready((AUTO_FACE_MODELS, AUTO_BODY_MODELS)):
+                            return shown, gr.update()
+                        try:
+                            boxes, msg = auto_boxes(img)
+                        except Exception as e:
+                            boxes, msg = {}, f'자동 인식 실패: {type(e).__name__}: {e}'
+                            traceback.print_exc()
+                        print(f'{PREFIX} auto box: {msg}')
+                        if not boxes:
+                            gr.Warning(msg)
+                            return shown, gr.update()
+                        return shown, f'box {format_boxes(boxes)}'
+
+                    box_guide.click(fn=_box_guide, inputs=[gallery_index], outputs=[backdrop], js=f'() => {index_js}')
+                    box_auto.click(fn=_box_auto, inputs=[backdrop, gallery_index], outputs=[backdrop, layout],
+                                   js=f'(b) => [b, {index_js}]')
+                    gr.HTML('', elem_id=f'rgn_boxes_{tab}')
+                with gr.Column(elem_id=f'rgn_pane_mask_{tab}', elem_classes=['rgn-off']):
                     try:
                         from modules_forge.forge_canvas.canvas import ForgeCanvas
                         with gr.Row(elem_classes=['rgn-actions']):
                             blank = gr.Button('빈 캔버스', size='sm', variant='secondary')
-                            guide = gr.Button('마지막 결과 불러오기', size='sm', variant='secondary')
-                            auto = gr.Button('자동 마스크', size='sm', variant='secondary')
+                            guide = gr.Button('현재 이미지 불러오기', size='sm', variant='secondary', elem_id=f'rgn_mask_guide_{tab}')
+                            auto = gr.Button('자동 마스크', size='sm', variant='secondary', elem_id=f'rgn_mask_auto_{tab}')
                         # Colours and the eraser live in the canvas toolbar (javascript/).
                         canvas = ForgeCanvas(height=420, scribble_color=MASK_COLORS[0][1], scribble_color_fixed=True,
                                              scribble_width=40, scribble_alpha=55, scribble_alpha_fixed=True,
@@ -1401,7 +1904,7 @@ if scripts is not None:
                         legend = ''.join(f'<span class="rgn-chip" style="--rgn-color:{color}">{letter}</span>'
                                          for letter, color, _ in MASK_COLORS)
                         gr.HTML(f'<div class="rgn-help">{legend}<span>캔버스에 마우스를 올리면 위쪽 도구모음에서 색과 지우개를 '
-                                '고를 수 있어요 (Shift = 지우개). <b>자동 마스크</b>는 캔버스의 그림, 없으면 마지막 결과에서 '
+                                '고를 수 있어요 (Shift = 지우개). <b>자동 마스크</b>는 캔버스의 그림, 없으면 현재 이미지에서 '
                                 '인물을 찾아 왼쪽부터 A, B, C… 로 칠해요. 프롬프트에는 <code>&lt;rgn M=A&gt;</code> … '
                                 '<code>&lt;/rgn&gt;</code> 처럼 연결하고, 얼굴·몸통은 넉넉히, 맞닿는 곳과 배경은 비워 두세요.'
                                 '</span></div>')
@@ -1417,15 +1920,15 @@ if scripts is not None:
                             w, h = int(w or 1216), int(h or 832)
                             return np.full((max(64, h), max(64, w), 3), 255, dtype=np.uint8), None
 
-                        def _guide(w, h):
+                        def _guide(w, h, index):
                             import numpy as np
-                            img = _last_result.get(tab)
+                            img = _current_image(index)
                             if img is None:
                                 print(f'{PREFIX} no generated image yet; creating a blank canvas instead')
                                 return _blank(w, h)
                             return np.array(img.convert('RGB')), None
 
-                        def _auto(current):
+                        def _auto(current, index):
                             import numpy as np
                             from PIL import Image
                             img = None
@@ -1435,35 +1938,19 @@ if scripts is not None:
                                     and current[..., :3].min() < 250:
                                 img = Image.fromarray(np.ascontiguousarray(current[..., :3]).astype(np.uint8))
                             if img is None:
-                                img = _last_result.get(tab)
+                                img = _current_image(index)
                             if img is None:
                                 msg = '캔버스에 그림을 넣거나 먼저 한 장 생성해 주세요.'
                                 print(f'{PREFIX} auto mask: {msg}')
                                 gr.Warning(msg)
                                 return gr.update(), gr.update()
-                            missing = missing_auto_models()
-                            if missing:
-                                # First use: fetch the models (about 175 MB) once.
-                                print(f'{PREFIX} auto mask: downloading {", ".join(missing)}')
-                                gr.Info('자동 마스크 모델을 처음 한 번 받는 중이에요 (약 175MB). 잠시만 기다려 주세요.')
-                                failed = download_auto_models(missing)
-                                if failed:
-                                    gr.Warning('모델 일부를 받지 못했어요. 있는 모델로 진행해요. 자세한 내용은 콘솔을 확인해 주세요.')
-                            try:
-                                bg, fg, msg = auto_mask_canvas(img)
-                            except Exception as e:
-                                msg = f'자동 마스크 실패: {type(e).__name__}: {e}'
-                                print(f'{PREFIX} {msg}')
-                                gr.Warning(msg)
-                                return np.array(img.convert('RGB')), None
-                            print(f'{PREFIX} auto mask: {msg}')
-                            if fg is None:
-                                gr.Warning(msg)
-                            return bg, fg
+                            return _run_auto(img) or (gr.update(), gr.update())
 
                         blank.click(fn=_blank, inputs=[hidden_w, hidden_h], outputs=[canvas.background, canvas.foreground], js=read_size)
-                        auto.click(fn=_auto, inputs=[canvas.background], outputs=[canvas.background, canvas.foreground])
-                        guide.click(fn=_guide, inputs=[hidden_w, hidden_h], outputs=[canvas.background, canvas.foreground], js=read_size)
+                        auto.click(fn=_auto, inputs=[canvas.background, gallery_index], outputs=[canvas.background, canvas.foreground],
+                                   js=f'(b) => [b, {index_js}]')
+                        guide.click(fn=_guide, inputs=[hidden_w, hidden_h, gallery_index], outputs=[canvas.background, canvas.foreground],
+                                    js=f'(w, h) => [...({read_size})(w, h), {index_js}]')
                     except Exception as e:
                         print(f'{PREFIX} mask canvas unavailable: {e}')
             def _setting(name):
@@ -1481,10 +1968,12 @@ if scripts is not None:
                 return get
 
             self.infotext_fields = [(enabled, _setting('enabled')), (base, _setting('base')), (feather, _setting('feather')),
-                                    (prepend, _setting('prepend')), (ramp, _setting('ramp')), (ramp_lora, _setting('ramp_lora'))]
+                                    (prepend, _setting('prepend'))]
+            self.infotext_fields.append((layout, lambda params: None if (v := layout_from_info(params)) is None else gr.update(value=v)))
             if canvas_args:
                 self.infotext_fields += [(canvas_args[0], _mask_part(0)), (canvas_args[1], _mask_part(1))]
-            return [enabled, base, feather, prepend, ramp, ramp_lora] + canvas_args
+            self.infotext_fields.append((follow, _setting('follow')))
+            return [enabled, base, feather, prepend, layout] + canvas_args + [follow]
 
         def process(self, p, *args):
             _reset_state()
@@ -1517,7 +2006,7 @@ if scripts is not None:
 
         def process_batch(self, p, *args, **kwargs):
             _reset_state()
-            enabled, base, feather, prepend, ramp, ramp_lora = _script_args(args)
+            enabled, base, feather, prepend = _script_args(args)
             prompts = list(getattr(p, 'prompts', None) or [])
             if not prompts or not any('<rgn' in str(x).lower() for x in prompts):
                 return
@@ -1541,7 +2030,27 @@ if scripts is not None:
                 for b_idx, region in enumerate(regions):
                     region['loras'] = list(found[b_idx]) if b_idx < len(found) else []
             masks = {}
-            if any(r.get('m') for _, regions in parsed for r in regions):
+            mode, boxes = _layout_arg(args)
+            uses_slot = any(r.get('m') for _, regions in parsed for r in regions)
+            if uses_slot and mode == 'box':
+                layer = {slot: float(i + 1) for i, slot in enumerate(boxes)}
+                for _, regions in parsed:
+                    # Overlaps go to the box on top, unless the prompt sets Z itself.
+                    stacked = not any(r.get('z_set') for r in regions)
+                    for region in regions:
+                        slot = region.get('m', 0)
+                        if stacked and slot in layer:
+                            region['z'] = layer[slot]
+                        if not slot:
+                            continue
+                        if slot not in boxes:
+                            print(f'{PREFIX} M={MASK_COLORS[slot - 1][0]} has no box; using RW/RH rectangle only')
+                            continue
+                        region['x'] = _intersect(region['x'], boxes[slot][0])
+                        region['y'] = _intersect(region['y'], boxes[slot][1])
+                        if region['x'][1] <= region['x'][0] or region['y'][1] <= region['y'][0]:
+                            print(f'{PREFIX} M={MASK_COLORS[slot - 1][0]}: box and RW/RH do not overlap; region ignored')
+            elif uses_slot:
                 try:
                     masks = masks_from_canvas(*_mask_args(args))
                 except Exception as e:
@@ -1549,7 +2058,7 @@ if scripts is not None:
             for _, regions in parsed:
                 for region in regions:
                     slot = region.get('m', 0)
-                    if not slot:
+                    if not slot or mode == 'box':
                         continue
                     if slot not in masks:
                         print(f'{PREFIX} M={MASK_COLORS[slot - 1][0]} has nothing painted in its colour; using RW/RH rectangle only')
@@ -1590,33 +2099,36 @@ if scripts is not None:
                     for (r, _), r0 in zip(ctxs, first):
                         r['_lora_factors'] = r0.get('_lora_factors', [])
 
-            _state.update(active=True, samples=samples, base=base, feather=feather, lora_regions=lora_regions,
-                          ramp=ramp, ramp_lora=ramp_lora, hires=False, factor=ramp_factor(0, 1, ramp))
+            _state.update(active=True, samples=samples, base=base, feather=feather, lora_regions=lora_regions)
+            follow = _follow_arg(args)
+            if follow:
+                # Every picture of a batch has its people elsewhere, but LoRA areas are shared.
+                if len(samples) > 1:
+                    print(f'{PREFIX} follow: works with batch size 1 only; use batch count instead')
+                    follow = False
+                elif not _auto_models_for_follow():
+                    follow = False
+                else:
+                    size = max(p.height // FOLLOW_CELL, 1), max(p.width // FOLLOW_CELL, 1)
+                    _state['follow'] = {'at': list(FOLLOW_AT), 'moved': False, 'size': size,
+                                        'labels': region_labels(first, *size), 'z': [float(r['z']) for r in first]}
             desc = '; '.join(
                 f"RW={r['x'][0]:g}@{r['x'][1]:g} RH={r['y'][0]:g}@{r['y'][1]:g} S={r['strength']:g}"
                 + (f" Z={r['z']:g}" if r.get('z', 0.0) else '')
                 + (f" M={MASK_COLORS[r['m'] - 1][0]}" if r.get('mask') is not None else '')
                 + (' LoRA=' + ','.join(f'{n}:{w:g}' for n, w in r['loras']) if r['loras'] else '')
                 for r in first)
-            ramp_desc = f' ramp={ramp * 100:g}%' + ('' if ramp_lora else ' (prompt only)') if ramp > 0 else ''
-            print(f'{PREFIX} {len(first)} region(s) active: {desc} | base={base:g} feather={feather:g}{ramp_desc}')
+            print(f'{PREFIX} {len(first)} region(s) active: {desc} | base={base:g} feather={feather:g}')
             p.extra_generation_params['Regional Attn'] = (
-                f'v{VERSION}, base={base:g}, feather={feather:g}, prepend={prepend}'
-                + (f', ramp={ramp * 100:g}%, ramp_lora={ramp_lora}' if ramp > 0 else ''))
+                f'v{VERSION}, base={base:g}, feather={feather:g}, prepend={prepend}' + (', follow=True' if follow else ''))
+            if uses_slot and mode == 'box' and boxes:
+                p.extra_generation_params['Regional Attn boxes'] = format_boxes(boxes)
             used = {r['m']: r['mask'] for _, regions in parsed for r in regions if r.get('mask') is not None}
             if used:
                 try:
                     p.extra_generation_params['Regional Attn mask'] = encode_mask_info(masks)
                 except Exception as e:
                     print(f'{PREFIX} could not store mask in infotext: {e}')
-
-        def process_before_every_sampling(self, p, *args, **kwargs):
-            # Called before the first pass and again before Hires.fix. The ramp
-            # only applies to the first pass; Hires keeps regions at full strength.
-            if not _state['active']:
-                return
-            _state['hires'] = bool(getattr(p, 'is_hr_pass', False))
-            _state['factor'] = ramp_factor(0, 1, _state['ramp'], _state['hires'])
 
         @staticmethod
         def _restore_hr_prompts(p):
@@ -1642,7 +2154,7 @@ if scripts is not None:
                 first = int(getattr(processed, 'index_of_first_image', 0) or 0)
                 if images:
                     tab = 'img2img' if getattr(p, 'is_img2img', False) or hasattr(p, 'init_images') else 'txt2img'
-                    _last_result[tab] = images[min(first, len(images) - 1)]
+                    _last_result[tab] = (images, min(first, len(images) - 1))
             except Exception:
                 pass
             restore = getattr(p, '_rgn_hr_restore', None) or {}

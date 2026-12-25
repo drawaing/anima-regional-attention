@@ -24,12 +24,41 @@
 }
 
 .rgn-panel .rgn-actions {
-    gap: 6px;
+    gap: 8px;
+    margin-bottom: 10px;
 }
 
-.rgn-panel .rgn-actions button {
-    flex: 0 1 auto;
+/* One look for the buttons above the canvas and above the box editor. */
+.rgn-panel .rgn-actions button,
+.rgn-panel .rgn-box-bar button {
+    flex: 0 0 auto;
+    width: auto;
     min-width: 0;
+    height: 32px;
+    padding: 0 14px;
+    border: 1px solid var(--border-color-primary);
+    border-radius: 8px;
+    background: var(--background-fill-secondary);
+    box-shadow: none;
+    color: var(--body-text-color);
+    font-size: var(--text-sm);
+    font-weight: 500;
+    line-height: 1;
+    cursor: pointer;
+    transition: border-color 0.15s ease, background 0.15s ease;
+}
+
+.rgn-panel .rgn-actions button:hover,
+.rgn-panel .rgn-box-bar button:hover {
+    border-color: var(--color-accent);
+    background: var(--background-fill-primary);
+}
+
+.rgn-panel .rgn-actions button:focus-visible,
+.rgn-panel .rgn-box-bar button:focus-visible,
+.rgn-tabs .rgn-tab:focus-visible {
+    outline: 2px solid var(--color-accent);
+    outline-offset: 2px;
 }
 
 .rgn-panel .rgn-help {
@@ -58,6 +87,13 @@
     font-size: 11px;
     font-weight: 600;
     text-shadow: 0 0 2px rgba(0, 0, 0, 0.6);
+}
+
+/* Forge only makes the strokes see-through once one is drawn by hand; masks that are
+   loaded (auto mask, infotext) would hide the picture. Same value as BRUSH_ALPHA. */
+#rgn_mask_txt2img .forge-drawing-canvas,
+#rgn_mask_img2img .forge-drawing-canvas {
+    opacity: 0.55 !important;
 }
 
 /* Colour swatches and eraser injected into the Forge canvas toolbar. */
@@ -103,4 +139,215 @@
     margin-left: 2px;
     border-radius: 4px;
     color: #e8e8e8;
+}
+
+/* Folded mask string in generation info (see the javascript file). */
+.rgn-mask-info {
+    cursor: pointer;
+}
+
+.rgn-mask-info::before {
+    content: "[\B9C8\C2A4\D06C]"; /* [mask] in Korean */
+    opacity: 0.6;
+}
+
+.rgn-mask-info:not(.open) .rgn-mask-text {
+    font-size: 0;
+}
+
+.rgn-mask-info.open .rgn-mask-text {
+    overflow-wrap: anywhere;
+}
+
+/* Box / mask position tabs and the box editor. */
+.rgn-off {
+    display: none !important;
+}
+
+.rgn-tabs,
+.rgn-box-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+}
+
+.rgn-tabs {
+    border-bottom: 1px solid var(--border-color-primary);
+}
+
+.rgn-tabs .rgn-tab {
+    padding: 6px 14px;
+    border-bottom: 2px solid transparent;
+    color: var(--body-text-color-subdued);
+    cursor: pointer;
+}
+
+.rgn-tabs .rgn-tab.active {
+    border-bottom-color: var(--color-accent);
+    color: var(--body-text-color);
+    font-weight: 600;
+}
+
+.rgn-tab-note,
+.rgn-box-help {
+    font-size: var(--text-sm);
+    color: var(--body-text-color-subdued);
+}
+
+.rgn-tab-note {
+    margin-left: auto;
+}
+
+.rgn-warning {
+    margin-top: 6px;
+    padding: 4px 8px;
+    border-left: 3px solid #e0a020;
+    font-size: var(--text-sm);
+    color: var(--body-text-color);
+}
+
+.rgn-warning:empty,
+.rgn-stage-hint[hidden] {
+    display: none;
+}
+
+.rgn-box-bar {
+    margin-bottom: 10px;
+}
+
+.rgn-panel .rgn-box-bar .rgn-add {
+    border-color: var(--rgn-color);
+}
+
+.rgn-panel .rgn-box-bar .rgn-add.active {
+    background: var(--rgn-color);
+    color: #fff;
+    font-weight: 600;
+    text-shadow: 0 0 2px rgba(0, 0, 0, 0.7);
+}
+
+.rgn-box-bar .rgn-add + .rgn-undo {
+    margin-left: auto;
+}
+
+.rgn-panel .rgn-box-bar .rgn-undo {
+    padding: 0 10px;
+    font-size: 16px;
+}
+
+.rgn-panel .rgn-box-bar button:disabled {
+    opacity: 0.4;
+    cursor: default;
+}
+
+.rgn-stage {
+    position: relative;
+    margin: 8px auto;
+    border: 1px solid var(--border-color-primary);
+    background: var(--background-fill-secondary) center / contain no-repeat;
+    user-select: none;
+}
+
+.rgn-stage.dropping {
+    outline: 2px dashed var(--color-accent);
+    outline-offset: 2px;
+}
+
+.rgn-fill {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    pointer-events: none;
+}
+
+.rgn-stage.has-picture .rgn-stage-hint {
+    display: none;
+}
+
+.rgn-stage-hint {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 12px;
+    text-align: center;
+    color: var(--body-text-color-subdued);
+    pointer-events: none;
+}
+
+.rgn-box {
+    position: absolute;
+    box-sizing: border-box;
+    border: 2px solid var(--rgn-color);
+    cursor: move;
+    touch-action: none;
+    outline: none;
+}
+
+.rgn-box:focus-visible {
+    box-shadow: 0 0 0 2px var(--body-text-color);
+}
+
+.rgn-box-name {
+    position: absolute;
+    left: 6px;
+    top: 6px;
+    padding: 0 8px;
+    border-radius: 4px;
+    background: var(--rgn-color);
+    color: #fff;
+    font-weight: 600;
+    text-shadow: 0 0 2px rgba(0, 0, 0, 0.7);
+    pointer-events: none;
+}
+
+.rgn-box-remove {
+    position: absolute;
+    right: 6px;
+    top: 6px;
+    z-index: 1;
+    width: 22px;
+    height: 22px;
+    border-radius: 4px;
+    background: rgba(0, 0, 0, 0.55);
+    color: #fff;
+    line-height: 1;
+    cursor: pointer;
+}
+
+/* Only on the box in use, so it never hides a neighbour's letter. */
+.rgn-box:not(.selected, :hover) .rgn-box-remove {
+    display: none;
+}
+
+.rgn-handle {
+    position: absolute;
+    width: 14px;
+    height: 14px;
+}
+
+/* A box partly under another one can still be resized once it is selected. */
+.rgn-box.selected .rgn-handle {
+    z-index: 2;
+}
+
+.rgn-n, .rgn-s { left: 7px; right: 7px; width: auto; cursor: ns-resize; }
+.rgn-w, .rgn-e { top: 7px; bottom: 7px; height: auto; cursor: ew-resize; }
+.rgn-n, .rgn-nw, .rgn-ne { top: -7px; }
+.rgn-s, .rgn-sw, .rgn-se { bottom: -7px; }
+.rgn-w, .rgn-nw, .rgn-sw { left: -7px; }
+.rgn-e, .rgn-ne, .rgn-se { right: -7px; }
+.rgn-nw, .rgn-se { cursor: nwse-resize; }
+.rgn-ne, .rgn-sw { cursor: nesw-resize; }
+
+.rgn-box.selected .rgn-nw,
+.rgn-box.selected .rgn-ne,
+.rgn-box.selected .rgn-sw,
+.rgn-box.selected .rgn-se {
+    border: 2px solid var(--rgn-color);
+    border-radius: 50%;
+    background: #fff;
 }
