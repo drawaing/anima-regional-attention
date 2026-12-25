@@ -121,6 +121,10 @@ Regional Attention은 프롬프트 내부에서 `<rgn ...> ... </rgn>` 태그를
 | **겹친 곳** | 위에 쌓인 박스가 차지 | 칠한 색이 차지 |
 | **맞는 구도** | 나란히 서기처럼 간단한 구도 | 그 밖의 대부분. 특히 손잡기, 포옹, 업기처럼 닿거나 겹치는 자세 |
 
+![박스 탭](images/ui_box.webp)
+
+*박스 탭에서 자동 박스로 세 사람을 나눈 모습*
+
 박스 탭의 사용법은 다음과 같습니다.
 
 - **추가:** `+ A`를 누르면 빨간 A 박스가 생기고, 다시 누르면 사라집니다. **2명**, **3명**은 기존 박스를 지우고 좌우로 똑같이 나눈 박스를 만듭니다.
@@ -141,6 +145,10 @@ Regional Attention은 프롬프트 내부에서 `<rgn ...> ... </rgn>` 태그를
 기본적인 사각형 영역 분할은 좌우로 캐릭터를 배치하는 데 적합합니다. 하지만 한 캐릭터가 다른 캐릭터보다 작거나, 위아래로 배치되는 등 복잡한 구도에서는 사각형만으로 원하는 영역을 정확하게 지정하기 어렵습니다.
 
 이때는 **마스크** 탭을 활용하면 됩니다. 캔버스에 직접 색을 칠하는 방식으로 각 캐릭터가 위치할 영역을 자유롭게 지정할 수 있습니다.
+
+![마스크 탭](images/ui_mask.webp)
+
+*마스크 탭에서 자동 마스크로 업기 자세를 칠한 모습*
 
 ### 1. 마스크 캔버스 생성
 
@@ -367,7 +375,7 @@ the red-haired girl and the pink-haired girl press their cheeks together
 
 특히 일반적인 방식으로 두 개의 캐릭터 LoRA를 함께 적용했을 때 발생할 수 있는 외형 혼합 문제를 영역별 적용으로 줄일 수 있다는 점을 확인할 수 있습니다.
 
-### 7. 마스크와 캐릭터 LoRA 조합 (키 차이)
+### 7. 마스크와 캐릭터 LoRA 조합
 
 | 마스크 | 생성 결과 |
 |---|---|
@@ -390,7 +398,7 @@ the tall girl on the left gently pats the head of the small girl on the right
 
 이 예제처럼 마스크는 캐릭터의 위치뿐 아니라 크기 차이와 상호작용이 이루어지는 공간을 고려해 작성하는 것이 좋습니다.
 
-### 8. 자동 마스크로 업기
+### 8. 자동 마스크 사용 예시 1
 
 | 마스크 | 생성 결과 |
 |---|---|
@@ -406,7 +414,7 @@ the tall girl on the left gently pats the head of the small girl on the right
 <rgn M=B> <lora:kana_arima_anima_xipa:1> @kana_arima, arima kana, 1girl, red hair, red eyes, short hair, bob cut, inverted bob, blunt bangs, no pupils, @kana_uniform, school uniform, blue jacket, red bow, white collared shirt, grey pleated skirt, white socks, brown loafers, on another's back, arms around neck, blush, embarrassed </rgn>
 ```
 
-### 9. 자동 마스크로 손잡고 달리기
+### 9. 자동 마스크 사용 예시 2
 
 | 마스크 | 생성 결과 |
 |---|---|
