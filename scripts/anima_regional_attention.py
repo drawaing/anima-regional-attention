@@ -711,6 +711,15 @@ def split_by_faces(faces, H, W, person=None, size_power=0.5, reach=3.5, owned=No
     return labels
 
 
+def _grow(mask, size):
+    """`mask` widened by a disc `size` pixels across; far faster than cv2.dilate for a big disc."""
+    import cv2
+    import numpy as np
+    if not mask.any():
+        return mask
+    return cv2.distanceTransform((~mask).astype(np.uint8), cv2.DIST_L2, 5) <= size / 2.0
+
+
 def _claim_heads(labels, faces, empty_zone, body_zone):
     """Give the room around each head to the nearest head, in place.
 
@@ -922,9 +931,8 @@ def auto_mask_canvas(image, max_regions=MASK_SLOTS):
         # Leave generous room around people: generation never lands exactly
         # on the old outline, and a loose region is easier to trim than to grow.
         g = max(3, int(max(H, W) * AUTO_GROW)) | 1
-        grow = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (g, g))
-        person = cv2.dilate(person.astype(np.uint8), grow) > 0
-        owned = {i: (m, np.ones((H, W), bool) if i in sam_only else cv2.dilate(m.astype(np.uint8), grow) > 0)
+        person = _grow(person, g)
+        owned = {i: (m, np.ones((H, W), bool) if i in sam_only else _grow(m, g))
                  for i, m in owned.items()}
         if boxes:
             # The cutout model sometimes takes flat background (a mirror, a
@@ -1341,7 +1349,7 @@ def _current_thw():
 _lora_file_cache = {}   # filename -> {module_name: (down, up, scale)}; small LRU in RAM
 LORA_CACHE_FILES = 4
 _lora_handles = []      # active forward-hook handles
-_lora_targets = {}      # module_name -> 'image' | 'context'
+_lora_packs = {}        # LoRA matrices on the GPU, see _packed_loras
 
 
 def _module_kind(name):
@@ -1425,18 +1433,8 @@ def load_lora_factors(filename, module_names, n_blocks):
                 break
     _lora_file_cache[filename] = factors
     while len(_lora_file_cache) > LORA_CACHE_FILES:
-        old = _lora_file_cache.pop(next(iter(_lora_file_cache)))
-        _drop_device_copies(old)
+        _lora_file_cache.pop(next(iter(_lora_file_cache)))
     return factors
-
-
-def _drop_device_copies(factors=None):
-    """Free the GPU copies of LoRA factors made by the hooks."""
-    groups = [factors] if factors is not None else list(_lora_file_cache.values())
-    for group in groups:
-        for down, _, _ in group.values():
-            if hasattr(down, '_rgn_dev'):
-                del down._rgn_dev
 
 
 def _token_view(x):
@@ -1448,77 +1446,83 @@ def _token_view(x):
     return None
 
 
-def _nonzero_cached(key, weights, keep=None, eps=1e-4):
+def _nonzero_cached(key, weights, eps=1e-4):
     """Indices and values of weights > eps, cached (nonzero() syncs the GPU)."""
     hit = _mask_cache.get(key)
     if hit is None:
         idx = (weights > eps).nonzero().squeeze(1)
-        hit = (idx, weights.index_select(0, idx), keep) if idx.numel() else (None, None, keep)
+        hit = (idx, weights.index_select(0, idx)) if idx.numel() else (None, None)
         _mask_cache[key] = hit
-    return hit[0], hit[1]
+    return hit
+
+
+def _pack_loras(module_name, regions, device, dtype):
+    """Every LoRA of `regions` on one module as a single pair of matrices, or None.
+
+    Returns (down [R, in], up [R, out] with scale and weight applied, ranks),
+    where `ranks` is ((region index, rank), ...) and R their sum.
+    """
+    downs, ups, ranks = [], [], []
+    for i, region in enumerate(regions):
+        for lora in region.get('_lora_factors', ()):
+            f = lora['factors'].get(module_name)
+            if f is None:
+                continue
+            down, up, scale = f
+            downs.append(down.to(device=device, dtype=dtype))
+            ups.append(up.to(device=device, dtype=dtype).t() * (scale * lora['weight']))
+            ranks.append((i, down.shape[0]))
+    if not downs:
+        return None
+    return torch.cat(downs), torch.cat(ups).contiguous(), tuple(ranks)
+
+
+def _packed_loras(key, *args):
+    """_pack_loras kept on the GPU until the generation or its regions change."""
+    if key not in _lora_packs:
+        _lora_packs[key] = _pack_loras(*args)
+    return _lora_packs[key]
+
+
+def _rank_weights(ranks, T, H, W, device, dtype):
+    """[1, N, R]: how much each token takes from each rank, i.e. its region's LoRA mask."""
+    key = ('lora', T, H, W, str(device), dtype, ranks)
+    weights = _mask_cache.get(key)
+    if weights is None:
+        masks = lora_masks(_state['lora_regions'], T, H, W, _state['feather'], device)
+        weights = torch.cat([masks[i][:, None].expand(-1, n) for i, n in ranks], 1).to(dtype)[None]
+        _mask_cache[key] = weights
+    return weights
 
 
 def _make_hook(module_name, kind):
     def hook(module, inputs, output):
-        if not _state['active'] or not inputs:
+        if not _state['active'] or not inputs or not torch.is_tensor(inputs[0]):
             return output
-        x = inputs[0]
-        if not torch.is_tensor(x):
-            return output
-        entries = []
+        x, device, dtype = inputs[0], output.device, output.dtype
+        linear = torch.nn.functional.linear
         if kind == 'context':
             region = getattr(_tls, 'region', None)
             if region is None:
                 return output
-            for lora in region.get('_lora_factors', ()):
-                f = lora['factors'].get(module_name)
-                if f is not None:
-                    entries.append((f, lora['weight'], None, None))
-        else:
-            thw = _current_thw()
-            if thw is None:
+            pack = _packed_loras((module_name, id(region), device, dtype), module_name, [region], device, dtype)
+            if pack is None:
                 return output
-            xt = _token_view(x)
-            T, H, W = thw
-            sub = getattr(_tls, 'sub', None)  # token subset during a region cross-attn call
-            n_expected = T * H * W if sub is None else int(sub.numel())
-            if xt is None or xt.shape[1] != n_expected:
-                return output
-            key = ('lora', T, H, W, str(x.device))
-            masks = _mask_cache.get(key)
-            if masks is None:
-                masks = lora_masks(_state['lora_regions'], T, H, W, _state['feather'], x.device)
-                _mask_cache[key] = masks
-            for r_i, (region, mask) in enumerate(zip(_state['lora_regions'], masks)):
-                idx, vals = _nonzero_cached(('lnz', r_i, T, H, W, str(x.device), id(sub) if sub is not None else None),
-                                            mask if sub is None else mask.index_select(0, sub), keep=sub)
-                if idx is None:
-                    continue
-                for lora in region.get('_lora_factors', ()):
-                    f = lora['factors'].get(module_name)
-                    if f is not None:
-                        entries.append((f, lora['weight'], idx, vals))
-        if not entries:
+            down, up, _ = pack
+            return output + linear(linear(x.to(dtype), down), up.t())
+        thw = _current_thw()
+        xt = _token_view(x)
+        if thw is None or xt is None or xt.shape[1] != thw[0] * thw[1] * thw[2]:
             return output
-        xt = _token_view(x) if x.ndim != 2 else x.unsqueeze(0)
-        out_t = output.reshape(xt.shape[0], xt.shape[1], -1)  # fresh Linear output; safe to add in place
-        for (down, up, scale), weight, idx, vals in entries:
-            dev_key = (x.device, x.dtype)
-            cached = getattr(down, '_rgn_dev', None)
-            if cached is None or cached[0] != dev_key:
-                d = down.to(device=x.device, dtype=x.dtype)
-                u = up.to(device=x.device, dtype=x.dtype)
-                down._rgn_dev = (dev_key, d, u)
-            _, d, u = down._rgn_dev
-            s_ = scale * weight
-            if idx is None:
-                out_t = out_t + (torch.nn.functional.linear(torch.nn.functional.linear(xt, d), u) * s_).to(out_t.dtype)
-            else:
-                xs = xt.index_select(1, idx)
-                delta = torch.nn.functional.linear(torch.nn.functional.linear(xs, d), u)
-                delta = delta * (vals.to(delta.dtype) * s_)[None, :, None]
-                out_t.index_add_(1, idx, delta.to(out_t.dtype))
-        return out_t.reshape(output.shape)
+        pack = _packed_loras((module_name, None, device, dtype), module_name, _state['lora_regions'], device, dtype)
+        if pack is None:
+            return output
+        down, up, ranks = pack
+        # Masking between down and up touches only a few numbers per token;
+        # cutting the tokens of each region out and back in copies whole layers.
+        mid = linear(xt.to(dtype), down) * _rank_weights(ranks, *thw, device, dtype)
+        out = output.reshape(xt.shape[0], xt.shape[1], -1)  # fresh Linear output; safe to add in place
+        return out.baddbmm_(mid, up.expand(out.shape[0], -1, -1)).reshape(output.shape)
     return hook
 
 
@@ -1581,29 +1585,27 @@ def prepare_regional_loras(p, regions):
 
 
 def _blend_cross_attention(module, original_forward, x, context, rope_emb, transformer_options):
-    out = original_forward(module, x, context, rope_emb=rope_emb, transformer_options=transformer_options)
+    """Cross-attention where each token mixes the common prompt with its regions' prompts.
+
+    Same as running the layer once per prompt and blending the results, but the
+    queries and the output projection do not depend on the prompt (the former)
+    or are linear in it (the latter), so both run only once.
+    """
     thw = _current_thw()
-    if thw is None or not isinstance(transformer_options, dict):
-        return out
-    cond_indices = transformer_options.get('cond_indices')
-    sigmas = transformer_options.get('sigmas')
-    if not cond_indices or sigmas is None:
-        return out
+    options = transformer_options if isinstance(transformer_options, dict) else {}
+    cond_indices, sigmas = options.get('cond_indices'), options.get('sigmas')
+    if thw is None or not cond_indices or sigmas is None or x.shape[1] != thw[0] * thw[1] * thw[2]:
+        return original_forward(module, x, context, rope_emb=rope_emb, transformer_options=transformer_options)
     T, H, W = thw
-    if x.shape[1] != T * H * W:
-        return out
     per_chunk = int(sigmas.shape[0]) if hasattr(sigmas, 'shape') and sigmas.ndim > 0 else 1
     samples = _state['samples']
-    out = out.clone()
-    for s_idx, region_ctx in enumerate(samples):
-        if not region_ctx:
-            continue
+    q, k, v = module.compute_qkv(x, context, rope_emb=rope_emb)
+    out = module.torch_attention_op(q, k, v, transformer_options=transformer_options)
+    for s_idx, region_ctx in enumerate(samples[:per_chunk]):
         # Rows are laid out chunk by chunk, each chunk holding the batch samples
         # in order, so a COND row belongs to sample (row % per_chunk).
-        if s_idx >= per_chunk:
-            continue
         rows = [i for i in cond_indices if i % per_chunk == s_idx and i < x.shape[0]]
-        if not rows:
+        if not region_ctx or not rows:
             continue
         key = (id(samples), s_idx, T, H, W, str(x.device))
         weights = _mask_cache.get(key)
@@ -1613,28 +1615,32 @@ def _blend_cross_attention(module, original_forward, x, context, rope_emb, trans
             _mask_cache[key] = weights
         g_w, r_ws = weights
         idx = torch.tensor(rows, device=x.device, dtype=torch.long)
-        x_rows = x.index_select(0, idx)
+        q_rows = q.index_select(0, idx)
         blended = out.index_select(0, idx) * g_w.to(out.dtype)[None, :, None]
         for j, ((region, ctx), r_w) in enumerate(zip(region_ctx, r_ws)):
             # Cross-attention queries are independent per token (no rope), so a
             # region only needs to attend for the tokens inside its own mask.
-            tok, _ = _nonzero_cached(('xnz',) + key + (j,), weights[1][j])
+            tok, share = _nonzero_cached(('xnz',) + key + (j,), r_w)
             if tok is None:
                 continue
-            c = ctx.to(device=context.device, dtype=context.dtype)
+            c_key = ('ctx',) + key + (j, context.dtype)
+            c = _mask_cache.get(c_key)
+            if c is None:
+                c = _mask_cache[c_key] = ctx.to(device=context.device, dtype=context.dtype)
             while c.ndim < context.ndim:
                 c = c.unsqueeze(1)
             c = c.expand(len(rows), *c.shape[1:])
-            prev, prev_sub = getattr(_tls, 'region', None), getattr(_tls, 'sub', None)
-            _tls.region, _tls.sub = region, tok
+            prev = getattr(_tls, 'region', None)
+            _tls.region = region
             try:
-                r_out = original_forward(module, x_rows.index_select(1, tok), c, rope_emb=rope_emb,
-                                         transformer_options=transformer_options)
+                # Only k and v are wanted, so one token stands in for the queries.
+                _, k, v = module.compute_qkv(x.index_select(0, idx)[:, :1], c, rope_emb=rope_emb)
             finally:
-                _tls.region, _tls.sub = prev, prev_sub
-            blended.index_add_(1, tok, (r_out * r_w.index_select(0, tok).to(r_out.dtype)[None, :, None]).to(blended.dtype))
-        out.index_copy_(0, idx, blended.to(out.dtype))
-    return out
+                _tls.region = prev
+            r_out = module.torch_attention_op(q_rows.index_select(1, tok), k, v, transformer_options=transformer_options)
+            blended.index_add_(1, tok, r_out * share.to(r_out.dtype)[None, :, None])
+        out = out.index_copy(0, idx, blended)
+    return module.output_dropout(module.output_proj(out))
 
 
 def install_hooks():
@@ -1693,10 +1699,10 @@ def _reset_state():
     _state['lora_regions'] = []
     _state['follow'] = None
     _mask_cache.clear()
+    _lora_packs.clear()
     remove_lora_hooks()
     _tls.warned = False
     _tls.region = None
-    _tls.sub = None
 
 
 # ---------------------------------------------------------------------------
@@ -2147,7 +2153,6 @@ if scripts is not None:
 
         def postprocess(self, p, processed, *args):
             _reset_state()
-            _drop_device_copies()
             self._restore_hr_prompts(p)
             try:
                 images = list(getattr(processed, 'images', None) or [])
