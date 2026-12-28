@@ -33,6 +33,7 @@ import os
 import re
 import threading
 import traceback
+import weakref
 
 import torch
 
@@ -1349,6 +1350,7 @@ def _current_thw():
 _lora_file_cache = {}   # filename -> {module_name: (down, up, scale)}; small LRU in RAM
 LORA_CACHE_FILES = 4
 _lora_handles = []      # active forward-hook handles
+_reported = set()       # messages of _report_broken already printed
 _lora_packs = {}        # LoRA matrices on the GPU, see _packed_loras
 
 
@@ -1643,6 +1645,39 @@ def _blend_cross_attention(module, original_forward, x, context, rope_emb, trans
     return module.output_dropout(module.output_proj(out))
 
 
+def _is_broken(x):
+    return not bool(torch.isfinite(x.sum(dtype=torch.float32)))
+
+
+def _repair_block(run, x, anima_nn):
+    """Redo a block whose output has NaN/inf, this time with PyTorch's attention.
+
+    SageAttention computes values in fp16, which cannot hold numbers above
+    65504; one overflow spreads to every pixel and the picture turns black.
+    """
+    if _is_broken(x):
+        _report_broken('values were already broken before this block')
+        return None
+    from backend.attention import attention_pytorch
+    previous = anima_nn.attention_function
+    anima_nn.attention_function = attention_pytorch
+    try:
+        out = run()
+    finally:
+        anima_nn.attention_function = previous
+    if _is_broken(out):
+        _report_broken('still broken with PyTorch attention')
+        return None
+    _report_broken(f'fixed by redoing it with PyTorch attention instead of {getattr(previous, "__name__", previous)}')
+    return out
+
+
+def _report_broken(what):
+    if what not in _reported:  # once per generation; this can happen at every step
+        _reported.add(what)
+        print(f'{PREFIX} NaN/inf in block {getattr(_tls, "block", "?")}: {what}')
+
+
 def install_hooks():
     global _hooks_installed
     if _hooks_installed:
@@ -1680,8 +1715,13 @@ def install_hooks():
             return orig_block_forward(self, x_B_T_H_W_D, *args, **kwargs)
         prev = getattr(_tls, 'thw', None)
         _tls.thw = tuple(int(v) for v in x_B_T_H_W_D.shape[1:4])
+        _tls.block = getattr(self, '_rgn_index', '?')
         try:
-            return orig_block_forward(self, x_B_T_H_W_D, *args, **kwargs)
+            out = orig_block_forward(self, x_B_T_H_W_D, *args, **kwargs)
+            if _is_broken(out):
+                fixed = _repair_block(lambda: orig_block_forward(self, x_B_T_H_W_D, *args, **kwargs), x_B_T_H_W_D, anima_nn)
+                out = out if fixed is None else fixed
+            return out
         finally:
             _tls.thw = prev
 
@@ -1693,6 +1733,196 @@ def install_hooks():
     return True
 
 
+# ---------------------------------------------------------------------------
+# Memory guard: black pictures, odd hires pictures
+# ---------------------------------------------------------------------------
+
+_vae_copy = {}  # {'model': weakref to the VAE model, 'weights': its good weights in RAM}
+_hires = {}  # {'p': weakref to the running job, 'latent': what the VAE decoded last, 'conds': see _renew_hires_conds}
+
+
+def _vae_weights(model):
+    yield from model.named_parameters()
+    yield from model.named_buffers()
+
+
+def _vae_file_weights(shapes):
+    """The weights of the selected VAE file, or None when no file has all of `shapes`."""
+    try:
+        from backend.utils import load_torch_file
+        from modules.sd_models import model_data
+        for path in model_data.forge_loading_parameters.get('additional_modules') or []:
+            if not str(path).endswith('.safetensors') or os.path.getsize(path) > 1e9:
+                continue  # a text encoder
+            sd = load_torch_file(path)
+            if all(name in sd and sd[name].shape == shape for name, shape in shapes.items()):
+                return sd
+    except Exception as exc:
+        print(f'{PREFIX} VAE file not read, using the weights in memory instead: {type(exc).__name__}: {exc}')
+    return None
+
+
+def _knows_vae(model):
+    known = _vae_copy.get('model')
+    return known is not None and known() is model
+
+
+def _remember_vae(model, works):
+    """Keep good weights (about 240 MB): from the file, else of a VAE that has just worked."""
+    if _knows_vae(model):
+        return
+    now = dict(_vae_weights(model))
+    good = _vae_file_weights({name: w.shape for name, w in now.items()})
+    if good is None:
+        if not works:
+            return
+        good = now
+    _vae_copy.clear()
+    weights = {name: good[name].detach().to(device='cpu', dtype=w.dtype, copy=True) for name, w in now.items()}
+    _vae_copy.update(model=weakref.ref(model), weights=weights)
+
+
+def _restore_vae(model):
+    """Put back every weight that differs from the good copy; returns what it found."""
+    changed = []
+    for name, w in _vae_weights(model):
+        good = _vae_copy['weights'].get(name)
+        if good is None or good.shape != w.shape:
+            continue
+        # Compared where the weight is, so nothing but the copy has to be moved.
+        good = good.to(device=w.device, dtype=w.dtype, copy=True)
+        if torch.equal(w, good):
+            continue
+        wrong = int((w != good).sum())
+        changed.append(f'{name} on {w.device}: {wrong}/{w.numel()} values, {int((~torch.isfinite(w)).sum())} NaN/inf')
+        # New memory rather than a write in place: the old one may be a read-only
+        # file mapping, or still be written to by whatever broke it.
+        w.data = good
+    return changed
+
+
+def _is_hires_pass():
+    job = _hires.get('p')
+    return bool(getattr(job() if job else None, 'is_hr_pass', False))
+
+
+def _hires_difference(latent):
+    """How far the latent for the hires pass is from the first pass, in percent of its contrast."""
+    first = _hires.get('latent')
+    if first is None or latent.ndim < 4 or first.shape[0] != latent.shape[1]:
+        return None
+    small = torch.nn.functional.adaptive_avg_pool2d(latent[0].float().cpu().reshape(latent.shape[1], -1, *latent.shape[-2:])[:, 0], (16, 16))
+    before = torch.nn.functional.adaptive_avg_pool2d(first, (16, 16))
+    return float((small - before).abs().mean() / before.std().clamp_min(1e-6)) * 100
+
+
+def _guard_vae(original, step):
+    def run(self, x, *args, **kwargs):
+        out = original(self, x, *args, **kwargs)
+        # Anima's VAE only. A broken input cannot be helped here.
+        if not getattr(self, 'is_wan', False) or not torch.is_tensor(out):
+            return out
+        model = self.first_stage_model
+        try:
+            broken = _is_broken(out)
+            if broken and _is_broken(x):
+                print(f'{PREFIX} VAE {step}: the values were already NaN/inf before the VAE')
+                return out
+            _remember_vae(model, not broken)
+            if not _knows_vae(model):
+                print(f'{PREFIX} VAE {step} gave NaN/inf (black picture): no good copy of the VAE; restart Forge')
+                return out
+            # Checked after use: the weights may break while they are moved to the GPU for it.
+            changed = _restore_vae(model)
+            if changed:
+                print(f'{PREFIX} VAE {step}: {len(changed)} weights had changed in memory and were restored: ' + '; '.join(changed[:4]))
+            elif broken:
+                print(f'{PREFIX} VAE {step} gave NaN/inf (black picture), but its weights are intact')
+            if changed or broken:
+                out = original(self, x, *args, **kwargs)
+                print(f'{PREFIX} VAE {step} done again: ' + ('still NaN/inf' if _is_broken(out) else 'fixed'))
+            if step == 'decode':
+                if x.ndim >= 4:
+                    _hires['latent'] = x[-1].detach().float().cpu().reshape(x.shape[1], -1, *x.shape[-2:])[:, 0]
+            elif _is_hires_pass():
+                _hires['report'] = f'VAE {"restored" if changed else "intact"}'
+                difference = _hires_difference(out)
+                if difference is not None:
+                    _hires['report'] += f', latent {difference:.0f}% off the first pass'
+            return out
+        except Exception as exc:
+            print(f'{PREFIX} VAE check failed: {type(exc).__name__}: {exc}')
+            return out
+    return run
+
+
+def _cond_tensors(value):
+    """Every tensor in a cached Forge conditioning, in order."""
+    if torch.is_tensor(value):
+        return [value]
+    if isinstance(value, dict):
+        value = list(value.values())
+    elif hasattr(value, 'batch'):
+        value = value.batch
+    elif hasattr(value, 'schedules'):
+        value = value.schedules
+    return [t for v in value for t in _cond_tensors(v)] if isinstance(value, (list, tuple)) else []
+
+
+_HIRES_CACHES = {'prompt': 'cached_hr_c', 'negative prompt': 'cached_hr_uc'}
+
+
+def _renew_hires_conds(p):
+    """Have Forge encode the hires prompts anew; it would reuse them until a prompt or LoRA changes."""
+    _hires['conds'] = {}
+    if not getattr(p, 'enable_hr', False):
+        return
+    for name, attr in _HIRES_CACHES.items():
+        cache = getattr(p, attr, None)
+        if isinstance(cache, list) and len(cache) >= 2 and cache[0] is not None:
+            _hires['conds'][name] = (cache[0], cache[1])
+            cache[0] = cache[1] = None
+
+
+def _compare_hires_conds(p):
+    """Says whether the stored encodings of the hires prompts were what they should have been."""
+    wrong, same = [], 0
+    for name, (key, old) in (_hires.pop('conds', None) or {}).items():
+        cache = getattr(p, _HIRES_CACHES[name], None)
+        if not cache or cache[0] != key:
+            continue  # another prompt, nothing to compare
+        old, new = _cond_tensors(old), _cond_tensors(cache[1])
+        off = 0.0 if len(old) == len(new) else float('inf')
+        for x, y in zip(old, new):
+            x, y = x.float().cpu(), y.float().cpu()
+            gap = float((x - y).abs().max() / y.abs().max().clamp_min(1e-6)) if x.shape == y.shape else float('inf')
+            off = max(off, gap if gap == gap else float('inf'))
+        if off > 0.01:
+            wrong.append(f'{name} (off by {off * 100:.0f}%)')
+        else:
+            same += 1
+    if wrong:
+        return 'stored prompts were wrong and replaced: ' + ', '.join(wrong)
+    return 'stored prompts fine' if same else 'prompts new'
+
+
+def install_vae_guard():
+    """Repair a VAE whose weights broke in memory.
+
+    Seen now and then: from one picture to the next the VAE returns only NaN,
+    which Forge saves as black, until the models are loaded again. Weights that
+    are merely wrong would show in the hires pass, which encodes the picture.
+    """
+    try:
+        from backend.patcher.vae import VAE
+    except Exception:
+        return
+    if not getattr(VAE, '_rgn_guard', False):
+        VAE._rgn_guard = True
+        VAE.encode = _guard_vae(VAE.encode, 'encode')
+        VAE.decode = _guard_vae(VAE.decode, 'decode')
+
+
 def _reset_state():
     _state['active'] = False
     _state['samples'] = []
@@ -1700,6 +1930,7 @@ def _reset_state():
     _state['follow'] = None
     _mask_cache.clear()
     _lora_packs.clear()
+    _reported.clear()
     remove_lora_hooks()
     _tls.warned = False
     _tls.region = None
@@ -1982,8 +2213,18 @@ if scripts is not None:
             return [enabled, base, feather, prepend, layout] + canvas_args + [follow]
 
         def process(self, p, *args):
+            install_vae_guard()  # also without regions: a broken VAE stays broken
             _reset_state()
+            _hires.clear()
+            _hires['p'] = weakref.ref(p)
+            if _is_anima(p):
+                _renew_hires_conds(p)
             p._rgn_hr_restore = {}
+
+        def process_before_every_sampling(self, p, *args, **kwargs):
+            if not getattr(p, 'is_hr_pass', False) or not _is_anima(p):
+                return
+            print(f"{PREFIX} hires check: {_hires.pop('report', 'VAE not used')}; {_compare_hires_conds(p)}")
 
         def before_process_batch(self, p, *args, **kwargs):
             # Runs before Forge parses <lora:...> tags. Pull LoRA tags out of
@@ -2087,6 +2328,8 @@ if scripts is not None:
                         continue
                     if text not in cache:
                         cache[text] = _encode(p, text)
+                        if _is_broken(cache[text]):
+                            print(f'{PREFIX} NaN/inf in the text encoding of a region prompt')
                     ctxs.append((r, cache[text]))
                 samples.append(ctxs)
             if not any(samples):
@@ -2105,6 +2348,11 @@ if scripts is not None:
                     for (r, _), r0 in zip(ctxs, first):
                         r['_lora_factors'] = r0.get('_lora_factors', [])
 
+            try:
+                for i, block in enumerate(p.sd_model.forge_objects.unet.model.diffusion_model.blocks):
+                    block._rgn_index = i
+            except Exception:
+                pass  # only used in messages
             _state.update(active=True, samples=samples, base=base, feather=feather, lora_regions=lora_regions)
             follow = _follow_arg(args)
             if follow:
