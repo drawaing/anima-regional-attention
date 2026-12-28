@@ -1,4 +1,4 @@
-"""Anima Regional Attention v0.6.
+"""Anima Regional Attention v0.7.
 
 One canvas, one forward pass. Inside every Anima DiT cross-attention, the
 positive (COND) rows attend to a different text context per image position:
@@ -51,7 +51,7 @@ MASK_COLORS = [('A', '#FF3030', 0.0), ('B', '#3060FF', 228.0), ('C', '#30D040', 
                ('E', '#20D8E8', 185.0), ('F', '#D040FF', 290.0)]
 MASK_SLOTS = len(MASK_COLORS)
 MASK_NAMES_KO = {'A': '빨강', 'B': '파랑', 'C': '초록', 'D': '노랑', 'E': '하늘', 'F': '보라'}
-VERSION = '0.6'
+VERSION = '0.7'
 DEFAULT_BASE = 0.15  # share of the common prompt inside regions
 DEFAULT_FEATHER = 0.02  # edge blur, share of the long side
 # Forge remembers slider values in ui-config.json by label, so changed defaults
