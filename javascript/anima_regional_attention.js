@@ -142,6 +142,7 @@
     const byId = (id) => document.getElementById(id);
     const round = (v) => Math.round(v * 1000) / 1000;
     const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+    const flip = (b) => ({ x0: b.y0, x1: b.y1, y0: b.x0, y1: b.x1 });
 
     function el(tag, cls, text) {
         const e = document.createElement(tag);
@@ -312,12 +313,15 @@
             this.redoButton.title = "다시 하기 (Ctrl+Y, Ctrl+Shift+Z)";
             this.redoButton.addEventListener("click", () => this.travel(1));
             bar.append(this.undoButton, this.redoButton);
-            for (const n of [2, 3]) {
+            this.turnButton = el("button", "rgn-turn");
+            this.turnButton.addEventListener("click", () => this.turn());
+            bar.appendChild(this.turnButton);
+            this.splitButtons = [2, 3].map((n) => {
                 const b = el("button", "rgn-split", `${n}명`);
-                b.title = `박스를 모두 지우고 좌우로 똑같이 ${n}칸을 만들어요`;
                 b.addEventListener("click", () => this.split(n));
                 bar.appendChild(b);
-            }
+                return b;
+            });
             this.layerButtons = [["맨 앞으로", true], ["맨 뒤로", false]].map(([name, front]) => {
                 const b = el("button", "rgn-layer", name);
                 b.title = front ? "고른 박스를 맨 위로 올려요. 겹친 곳은 위에 있는 박스가 가져가요" : "고른 박스를 맨 아래로 내려요";
@@ -503,17 +507,46 @@
             this.save();
         }
 
+        // Side by side <-> one above the other: left becomes top, and back again.
+        turn() {
+            this.stacked = !this.stacked;
+            for (const l in this.boxes) this.boxes[l] = flip(this.boxes[l]);
+            this.render();
+            this.save();
+        }
+
+        // The direction follows the boxes, which also change by hand, undo or loaded info.
+        direction() {
+            const all = Object.values(this.boxes);
+            const spread = (lo, hi) => {
+                const mid = all.map((b) => b[lo] + b[hi]);
+                return Math.max(...mid) - Math.min(...mid);
+            };
+            let d = 0;
+            if (all.length > 1) d = spread("y0", "y1") - spread("x0", "x1");
+            else if (all.length) d = all[0].x1 - all[0].x0 - (all[0].y1 - all[0].y0);
+            if (Math.abs(d) > 0.005) this.stacked = d > 0;
+            this.turnButton.textContent = this.stacked ? "↕ 세로" : "↔ 가로";
+            this.turnButton.title = this.stacked ? "지금은 위아래로 놓아요. 누르면 좌우로 바꿔요" : "지금은 좌우로 놓아요. 누르면 위아래로 바꿔요";
+            for (const b of this.splitButtons) {
+                b.title = `박스를 모두 지우고 ${this.stacked ? "위아래로" : "좌우로"} 똑같이 ${b.textContent[0]}칸을 만들어요`;
+            }
+        }
+
         split(n) {
             this.boxes = {};
-            for (let i = 0; i < n; i++) this.boxes[LETTERS[i]] = { x0: round(i / n), x1: round((i + 1) / n), y0: 0, y1: 1 };
+            for (let i = 0; i < n; i++) {
+                const box = { x0: round(i / n), x1: round((i + 1) / n), y0: 0, y1: 1 };
+                this.boxes[LETTERS[i]] = this.stacked ? flip(box) : box;
+            }
             this.selected = null;
             this.render();
             this.save();
         }
 
         add(letter) {
-            // Widest free column, or the middle when the width is already taken.
-            const taken = Object.values(this.boxes).sort((a, b) => a.x0 - b.x0);
+            // Widest free column (row when stacked), or the middle when all is taken.
+            const taken = Object.values(this.boxes).map((b) => (this.stacked ? flip(b) : b)).sort((a, b) => a.x0 - b.x0);
             let from = 0;
             let gap = [0, 0];
             for (const b of [...taken, { x0: 1, x1: 1 }]) {
@@ -522,7 +555,8 @@
             }
             const free = gap[1] - gap[0];
             if (free >= 0.15) {
-                this.boxes[letter] = { x0: gap[0], x1: round(gap[0] + Math.min(free, 0.5)), y0: 0, y1: 1 };
+                const box = { x0: gap[0], x1: round(gap[0] + Math.min(free, 0.5)), y0: 0, y1: 1 };
+                this.boxes[letter] = this.stacked ? flip(box) : box;
             } else {
                 this.boxes[letter] = { x0: 0.3, x1: 0.7, y0: 0.2, y1: 0.8 };
             }
@@ -698,6 +732,7 @@
                 for (const l of order) this.stage.appendChild(this.nodes[l]);
                 if (this.stage.contains(focused)) focused.focus({ preventScroll: true });
             }
+            this.direction();
             const at = order.indexOf(this.selected);
             this.layerButtons[0].disabled = at < 0 || at === order.length - 1;
             this.layerButtons[1].disabled = at <= 0;
