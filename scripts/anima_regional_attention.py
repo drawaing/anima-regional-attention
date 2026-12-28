@@ -753,6 +753,24 @@ def _match_bodies(faces, boxes):
     return bodies
 
 
+def _is_headless_body(cut, heads, boxes):
+    """Whether the cutout box `cut` is the body of someone whose head was found.
+
+    The cutout model sometimes leaves a head out (fox ears, the back of a head),
+    and the body alone would then count as one more person. The body box that
+    fits the cutout best tells: it holds that head.
+    """
+    def fit(box):
+        w = min(cut[2], box[2]) - max(cut[0], box[0])
+        h = min(cut[3], box[3]) - max(cut[1], box[1])
+        both = max(w, 0) * max(h, 0)
+        areas = (cut[2] - cut[0]) * (cut[3] - cut[1]) + (box[2] - box[0]) * (box[3] - box[1])
+        return both / max(areas - both, 1e-6)
+
+    best = max((box for box, _ in boxes), key=fit, default=None)
+    return best is not None and fit(best) >= 0.5 and any(_overlap_head(g, best) >= 0.6 for g in heads)
+
+
 def _overlap_head(head, box):
     """Share of `head`'s area inside `box`."""
     w = min(head[2], box[2]) - max(head[0], box[0])
@@ -851,6 +869,13 @@ def auto_mask_canvas(image, max_regions=MASK_SLOTS):
                     continue  # a background extra's body
                 insts.append((m, conf))
 
+    # Body boxes tell which way each person lies (anime person detector).
+    boxes = []
+    body_path = find_yolo_model(AUTO_BODY_MODELS)
+    if body_path is not None:
+        bres = _yolo(body_path)(bgr, conf=0.3, verbose=False)[0]
+        boxes = list(zip(bres.boxes.xyxy.cpu().numpy().tolist(), bres.boxes.conf.cpu().numpy().tolist()))
+
     # People seen from behind show no face: a confident cutout with no face
     # in it that is not part of someone else gets a stand-in "face" at its middle.
     standins = []
@@ -864,6 +889,8 @@ def auto_mask_canvas(image, max_regions=MASK_SLOTS):
                 or (m & with_face).sum() > 0.3 * area:
             continue
         ys, xs = np.nonzero(m)
+        if _is_headless_body((xs.min(), ys.min(), xs.max(), ys.max()), found, boxes):
+            continue
         cx, cy, half = float(xs.mean()), float(ys.mean()), area ** 0.5 / 6.0
         standins.append(((cx - half, cy - half, cx + half, cy + half), m))
     faces += [b for b, _ in standins]
@@ -872,14 +899,7 @@ def auto_mask_canvas(image, max_regions=MASK_SLOTS):
     faces = sorted(faces, key=size, reverse=True)[:max_regions]
     faces.sort(key=lambda b: center(b)[0])  # A, B, C ... from the left
 
-    # Body boxes tell which way each person lies (anime person detector).
-    bodies = {}
-    boxes = []
-    body_path = find_yolo_model(AUTO_BODY_MODELS)
-    if body_path is not None:
-        bres = _yolo(body_path)(bgr, conf=0.3, verbose=False)[0]
-        boxes = list(zip(bres.boxes.xyxy.cpu().numpy().tolist(), bres.boxes.conf.cpu().numpy().tolist()))
-        bodies = _match_bodies(faces, boxes)
+    bodies = _match_bodies(faces, boxes)
 
     person = None
     owned = {}
